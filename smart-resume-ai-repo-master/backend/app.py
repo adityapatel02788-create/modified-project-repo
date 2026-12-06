@@ -266,6 +266,8 @@ def health_check():
     port = int(os.environ.get('PORT', 5000))
     email_api_cfg = get_email_api_config()
     smtp_cfg = get_smtp_config()
+    skip_email_verif = should_skip_email_verification()
+    email_configured = is_email_service_configured()
     mail_provider = 'resend_http' if email_api_cfg['is_configured'] else ('smtp' if smtp_cfg['is_configured'] else 'not_configured')
 
     is_healthy = (db_status == 'connected')
@@ -283,7 +285,9 @@ def health_check():
             'gemini_configured': bool(get_gemini_api_key())
         },
         'mail': {
-            'configured': bool(email_api_cfg['is_configured'] or smtp_cfg['is_configured']),
+            'configured': email_configured,
+            'verification_required': bool(email_configured and not skip_email_verif),
+            'skip_email_verification': skip_email_verif,
             'provider': mail_provider,
             'mailer': smtp_cfg['mailer'],
             'email_api_configured': email_api_cfg['is_configured'],
@@ -548,6 +552,21 @@ def get_email_api_config() -> dict:
         'from_name': from_name,
         'is_configured': is_configured
     }
+
+
+def should_skip_email_verification() -> bool:
+    """Returns True when SKIP_EMAIL_VERIFICATION explicitly disables OTP verification."""
+    load_dotenv_custom(override=True)
+    return os.environ.get('SKIP_EMAIL_VERIFICATION', '').strip().lower() in ('1', 'true', 'yes')
+
+
+def is_email_service_configured() -> bool:
+    """Checks whether either Resend HTTP API or SMTP credentials are actually configured."""
+    api_cfg = get_email_api_config()
+    smtp_cfg = get_smtp_config()
+    if smtp_cfg.get('mailer') == 'resend':
+        return bool(api_cfg['is_configured'])
+    return bool(api_cfg['is_configured'] or smtp_cfg['is_configured'])
 
 
 def build_verification_email_bodies(code: str, recipient_name: str) -> tuple[str, str]:
@@ -958,6 +977,33 @@ def serve_static(path):
         return send_from_directory(app.static_folder, path)
     return send_from_directory(app.static_folder, 'index.html')
 
+def _create_verified_user_session(email: str, name: str, pwd_hash: str, pwd_salt: str, is_verified: int = 1) -> tuple[int, str]:
+    """Inserts or updates a user record and issues a new authenticated session token."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT id FROM users WHERE email = ?', (email,))
+    existing = cursor.fetchone()
+
+    if existing:
+        cursor.execute(
+            'UPDATE users SET password_hash = ?, password_salt = ?, name = ?, is_verified = ? WHERE email = ?',
+            (pwd_hash, pwd_salt, name, is_verified, email)
+        )
+        user_id = existing['id']
+    else:
+        cursor.execute(
+            'INSERT INTO users (email, password_hash, password_salt, name, is_verified) VALUES (?, ?, ?, ?, ?)',
+            (email, pwd_hash, pwd_salt, name, is_verified)
+        )
+        user_id = cursor.lastrowid
+
+    token = secrets.token_urlsafe(32)
+    cursor.execute('INSERT INTO sessions (token, user_id) VALUES (?, ?)', (token, user_id))
+    conn.commit()
+    conn.close()
+    return user_id, token
+
+
 # ----------------- Auth API Routes -----------------
 @app.route('/api/auth/send-verification', methods=['POST', 'OPTIONS'])
 def send_verification_code():
@@ -983,6 +1029,34 @@ def send_verification_code():
     if existing and existing['is_verified'] == 1:
         return jsonify({'success': False, 'error': 'An account with this email is already registered and verified. Please sign in.'}), 409
 
+    pwd_hash, pwd_salt = hash_password(password)
+    skip_verification = should_skip_email_verification()
+    email_configured = is_email_service_configured()
+
+    # Auto-verify fallback when email/SMTP is unconfigured or verification is explicitly skipped
+    if skip_verification or not email_configured:
+        print(
+            f"[AUTH] Auto-verifying registration for '{mask_email(email)}' "
+            f"(skip_verification={skip_verification}, email_configured={email_configured}).",
+            flush=True
+        )
+        user_id, token = _create_verified_user_session(email, name, pwd_hash, pwd_salt, is_verified=1)
+        PENDING_VERIFICATIONS.pop(email, None)
+        return jsonify({
+            'success': True,
+            'autoVerified': True,
+            'requiresVerification': False,
+            'token': token,
+            'user': {
+                'id': user_id,
+                'email': email,
+                'name': name,
+                'role': 'Candidate',
+                'isVerified': True
+            },
+            'message': 'Account created and verified successfully! Signing you in...'
+        })
+
     now = time.time()
     pending = PENDING_VERIFICATIONS.get(email)
     if pending and (now - pending.get('last_sent_at', 0)) < 60:
@@ -996,9 +1070,8 @@ def send_verification_code():
     code = str(secrets.randbelow(900000) + 100000)
     salt = secrets.token_hex(16)
     code_hash = hashlib.sha256((code + salt).encode('utf-8')).hexdigest()
-    pwd_hash, pwd_salt = hash_password(password)
 
-    # Dispatch code via server-side SMTP
+    # Dispatch code via configured HTTPS Email API (Resend) or SMTP
     sent, error_msg = send_verification_email(email, code, name)
     if not sent:
         return jsonify({
@@ -1021,6 +1094,8 @@ def send_verification_code():
 
     return jsonify({
         'success': True,
+        'autoVerified': False,
+        'requiresVerification': True,
         'message': f'A 6-digit verification code has been dispatched to {email}. Please check your inbox.',
         'email': email
     })
@@ -1059,29 +1134,7 @@ def verify_code_and_register():
     pwd_hash = pending['password_hash']
     salt = pending['password_salt']
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT id FROM users WHERE email = ?', (email,))
-    existing = cursor.fetchone()
-
-    if existing:
-        cursor.execute(
-            'UPDATE users SET password_hash = ?, password_salt = ?, name = ?, is_verified = 1 WHERE email = ?',
-            (pwd_hash, salt, name, email)
-        )
-        user_id = existing['id']
-    else:
-        cursor.execute(
-            'INSERT INTO users (email, password_hash, password_salt, name, is_verified) VALUES (?, ?, ?, ?, 1)',
-            (email, pwd_hash, salt, name)
-        )
-        user_id = cursor.lastrowid
-
-    # Create session token
-    token = secrets.token_urlsafe(32)
-    cursor.execute('INSERT INTO sessions (token, user_id) VALUES (?, ?)', (token, user_id))
-    conn.commit()
-    conn.close()
+    user_id, token = _create_verified_user_session(email, name, pwd_hash, salt, is_verified=1)
 
     # Clear pending verification immediately upon success
     PENDING_VERIFICATIONS.pop(email, None)
@@ -1089,7 +1142,7 @@ def verify_code_and_register():
     return jsonify({
         'success': True,
         'token': token,
-        'user': {'id': user_id, 'email': email, 'name': name}
+        'user': {'id': user_id, 'email': email, 'name': name, 'role': 'Candidate', 'isVerified': True}
     })
 
 @app.route('/api/register', methods=['POST', 'OPTIONS'])
@@ -1100,8 +1153,10 @@ def register():
     email = data.get('email', '').strip().lower()
     password = data.get('password', '').strip()
     name = data.get('name', '').strip() or email.split('@')[0]
-    # Mandatory email verification: direct registrations remain unverified (0) until code verification completes
+    # Direct registrations stay unverified (0) when email verification is active, or auto-verify when unconfigured/skipped
     is_verified = 0
+    if should_skip_email_verification() or not is_email_service_configured():
+        is_verified = 1
 
     if not email or not is_valid_email(email):
         return jsonify({'success': False, 'error': 'Please provide a valid, real email address.'}), 400
@@ -1112,33 +1167,18 @@ def register():
     cursor = conn.cursor()
     cursor.execute('SELECT id, is_verified FROM users WHERE email = ?', (email,))
     existing = cursor.fetchone()
+    conn.close()
     if existing and existing['is_verified'] == 1:
-        conn.close()
         return jsonify({'success': False, 'error': 'Account already exists with this email. Please sign in.'}), 409
 
     pwd_hash, salt = hash_password(password)
-    if existing:
-        cursor.execute(
-            'UPDATE users SET password_hash = ?, password_salt = ?, name = ?, is_verified = ? WHERE email = ?',
-            (pwd_hash, salt, name, is_verified, email)
-        )
-        user_id = existing['id']
-    else:
-        cursor.execute(
-            'INSERT INTO users (email, password_hash, password_salt, name, is_verified) VALUES (?, ?, ?, ?, ?)',
-            (email, pwd_hash, salt, name, is_verified)
-        )
-        user_id = cursor.lastrowid
-
-    token = secrets.token_urlsafe(32)
-    cursor.execute('INSERT INTO sessions (token, user_id) VALUES (?, ?)', (token, user_id))
-    conn.commit()
-    conn.close()
+    user_id, token = _create_verified_user_session(email, name, pwd_hash, salt, is_verified=is_verified)
 
     return jsonify({
         'success': True,
+        'autoVerified': bool(is_verified),
         'token': token,
-        'user': {'id': user_id, 'email': email, 'name': name}
+        'user': {'id': user_id, 'email': email, 'name': name, 'role': 'Candidate', 'isVerified': bool(is_verified)}
     })
 
 @app.route('/api/login', methods=['POST', 'OPTIONS'])

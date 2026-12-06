@@ -4483,6 +4483,44 @@ function AuthView({ onLoginSuccess }) {
   const [errorMessage, setErrorMessage] = useState('');
   const [infoMessage, setInfoMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [requiresEmailOtp, setRequiresEmailOtp] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    authApiFetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && data.mail) {
+          setRequiresEmailOtp(Boolean(data.mail.verification_required));
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  const persistVerifiedUserAndLogin = (serverUser, token, message) => {
+    let registeredUsers = [];
+    try {
+      registeredUsers = JSON.parse(localStorage.getItem('smart_resume_registered_users') || '[]');
+    } catch (e) {}
+    const cleanEmail = (serverUser.email || '').toLowerCase();
+    const newUser = {
+      id: serverUser.id || `user_${Date.now()}`,
+      email: cleanEmail,
+      name: serverUser.name || cleanEmail.split('@')[0],
+      role: serverUser.role || 'Candidate',
+      isVerified: true
+    };
+    const filtered = registeredUsers.filter(u => (u.email || '').toLowerCase() !== cleanEmail);
+    filtered.push(newUser);
+    localStorage.setItem('smart_resume_registered_users', JSON.stringify(filtered));
+    setIsLoading(false);
+    if (message) toast(message, 'success');
+    onLoginSuccess({
+      ...newUser,
+      token: token || 'session_' + Date.now()
+    });
+  };
 
   const isValidEmail = (str) => {
     return /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(str);
@@ -4624,6 +4662,14 @@ function AuthView({ onLoginSuccess }) {
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data && data.success) {
+        if (data.token && data.user && (data.autoVerified || data.requiresVerification === false)) {
+          persistVerifiedUserAndLogin(
+            data.user,
+            data.token,
+            data.message || 'Account created successfully! Welcome to Smart Resume AI.'
+          );
+          return;
+        }
         setPendingUser({
           email: cleanEmail,
           name: cleanName,
@@ -4632,7 +4678,7 @@ function AuthView({ onLoginSuccess }) {
         });
         setIsLoading(false);
         setAuthMode('verify');
-        setInfoMessage(`A 6-digit confirmation code has been dispatched to ${cleanEmail}. Please check your inbox.`);
+        setInfoMessage(data.message || `A 6-digit confirmation code has been dispatched to ${cleanEmail}. Please check your inbox.`);
         return;
       } else {
         setErrorMessage(data?.error || 'Failed to dispatch verification email. Please check your address or server settings.');
@@ -4679,27 +4725,16 @@ function AuthView({ onLoginSuccess }) {
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data && data.success && data.user) {
-        let registeredUsers = [];
-        try {
-          registeredUsers = JSON.parse(localStorage.getItem('smart_resume_registered_users') || '[]');
-        } catch (e) {}
-        const newUser = {
-          id: data.user.id || `user_${Date.now()}`,
-          email: pendingUser.email,
-          name: pendingUser.name,
-          role: 'Candidate',
-          isVerified: true
-        };
-        const filtered = registeredUsers.filter(u => u.email.toLowerCase() !== pendingUser.email);
-        filtered.push(newUser);
-        localStorage.setItem('smart_resume_registered_users', JSON.stringify(filtered));
-
-        setIsLoading(false);
-        toast('Email verified successfully! Welcome to Smart Resume AI.', 'success');
-        onLoginSuccess({
-          ...newUser,
-          token: data.token || 'session_' + Date.now()
-        });
+        persistVerifiedUserAndLogin(
+          {
+            id: data.user.id,
+            email: pendingUser.email,
+            name: pendingUser.name,
+            role: data.user.role || 'Candidate'
+          },
+          data.token,
+          'Email verified successfully! Welcome to Smart Resume AI.'
+        );
         return;
       } else {
         setErrorMessage(data?.error || 'Invalid verification code. Please check and try again.');
@@ -4869,7 +4904,11 @@ function AuthView({ onLoginSuccess }) {
               className="btn btn-primary auth-submit-btn"
               disabled={isLoading}
             >
-              {isLoading ? 'Processing...' : (authMode === 'register' ? 'Continue & Verify Email →' : 'Sign In to Workspace')}
+              {isLoading
+                ? (authMode === 'register' ? 'Creating Account...' : 'Signing In...')
+                : (authMode === 'register'
+                  ? (requiresEmailOtp ? 'Continue & Verify Email →' : 'Create Account & Sign In →')
+                  : 'Sign In to Workspace')}
             </button>
 
             {authMode !== 'verify' && (

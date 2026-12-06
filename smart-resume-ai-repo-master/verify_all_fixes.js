@@ -488,20 +488,19 @@ for route in routes:
 });
 
 // ----------------------------------------------------
-// TEST 20: Registration Differentiates Connectivity from SMTP Configuration
+// TEST 20: Registration Auto-Verify Fallback & Configured Email Delivery Handling
 // ----------------------------------------------------
-test('Registration API responds with 503 and clear SMTP message when unconfigured, without failing CORS', () => {
+test('Registration auto-verifies when unconfigured or SKIP_EMAIL_VERIFICATION=true, and sends OTP when configured', () => {
   const pyScript = `
-import sys, os, json
+import sys, os, json, secrets
+from unittest.mock import patch
 sys.path.insert(0, os.path.abspath('backend'))
 import app as backend_app
 
 client = backend_app.app.test_client()
 
-# Ensure SMTP credentials are empty / unconfigured
-os.environ['SMTP_HOST'] = 'smtp.gmail.com'
-os.environ['SMTP_USER'] = ''
-os.environ['SMTP_PASSWORD'] = ''
+for k in ('MAIL_MAILER', 'MAIL_HOST', 'SMTP_HOST', 'MAIL_USERNAME', 'SMTP_USER', 'MAIL_PASSWORD', 'SMTP_PASSWORD', 'EMAIL_API_KEY', 'RESEND_API_KEY', 'SKIP_EMAIL_VERIFICATION'):
+    os.environ.pop(k, None)
 
 # 1. Invalid input check (400)
 res_bad = client.post('/api/auth/send-verification',
@@ -511,16 +510,38 @@ res_bad = client.post('/api/auth/send-verification',
 assert res_bad.status_code == 400, f"Expected 400 for bad input, got {res_bad.status_code}"
 assert res_bad.headers.get('Access-Control-Allow-Origin') == 'http://localhost:5500'
 
-# 2. Valid input with unconfigured SMTP (503)
-res_smtp = client.post('/api/auth/send-verification',
+# 2. Valid input when email/SMTP is unconfigured -> Auto-verified immediately (200)
+test_email_auto = f"autoverify_{secrets.token_hex(4)}@example.com"
+res_auto = client.post('/api/auth/send-verification',
     headers={'Origin': 'http://127.0.0.1:5500', 'Content-Type': 'application/json'},
-    data=json.dumps({'email': 'new_dev_test@example.com', 'name': 'Aditya Developer', 'password': 'validPassword123!'})
+    data=json.dumps({'email': test_email_auto, 'name': 'Aditya Developer', 'password': 'validPassword123!'})
 )
-assert res_smtp.status_code == 503, f"Expected 503 for unconfigured SMTP, got {res_smtp.status_code}"
-assert res_smtp.headers.get('Access-Control-Allow-Origin') == 'http://127.0.0.1:5500'
-data = res_smtp.get_json()
-assert data['success'] == False
-assert 'SMTP' in data['error'] and ('credentials' in data['error'] or 'configured' in data['error']), f"Detailed SMTP message required, got: {data['error']}"
+assert res_auto.status_code == 200, f"Expected 200 auto-verify when unconfigured, got {res_auto.status_code}: {res_auto.get_data(as_text=True)}"
+assert res_auto.headers.get('Access-Control-Allow-Origin') == 'http://127.0.0.1:5500'
+data_auto = res_auto.get_json()
+assert data_auto['success'] is True and data_auto['autoVerified'] is True and data_auto.get('token'), data_auto
+assert data_auto['user']['isVerified'] is True, data_auto
+
+# Clean up test user row
+conn = backend_app.get_db_connection()
+cur = conn.cursor()
+cur.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE email = ?)', (test_email_auto,))
+cur.execute('DELETE FROM users WHERE email = ?', (test_email_auto,))
+conn.commit()
+conn.close()
+
+# 3. Configured SMTP failure when SKIP_EMAIL_VERIFICATION is not true -> 503 with sanitized error
+os.environ['MAIL_HOST'] = 'smtp.gmail.com'
+os.environ['MAIL_USERNAME'] = 'sender@gmail.com'
+os.environ['MAIL_PASSWORD'] = 'abcdefghijklmnop'
+with patch('app.send_verification_email', return_value=(False, 'Email delivery failed: SMTP authentication rejected.')):
+    res_fail = client.post('/api/auth/send-verification',
+        headers={'Origin': 'http://127.0.0.1:5500', 'Content-Type': 'application/json'},
+        data=json.dumps({'email': f"fail_{secrets.token_hex(4)}@example.com", 'name': 'Aditya', 'password': 'validPassword123!'})
+    )
+    assert res_fail.status_code == 503, f"Expected 503 on configured SMTP error, got {res_fail.status_code}"
+    assert res_fail.headers.get('Access-Control-Allow-Origin') == 'http://127.0.0.1:5500'
+    assert 'SMTP' in res_fail.get_json()['error']
 `;
 
   execFileSync(pythonCmd, ['-c', pyScript], { stdio: 'pipe' });
