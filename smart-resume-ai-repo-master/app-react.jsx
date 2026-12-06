@@ -125,23 +125,57 @@ function setApiBase(url) {
 const API_BASE = getApiBase();
 const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
 
+function isRemoteBackendTarget(url) {
+  const target = url || getDisplayApiUrl();
+  return Boolean(target && !target.includes('localhost') && !target.includes('127.0.0.1'));
+}
+
 async function authApiFetch(endpoint, options = {}) {
   const base = getApiBase();
   const url = `${base}${endpoint}`;
+  const isRemote = isRemoteBackendTarget(base || getDisplayApiUrl());
+  const timeoutMs = isRemote ? 60000 : 12000;
+  let wakeupTimer = null;
+  if (isRemote && typeof toast === 'function') {
+    wakeupTimer = setTimeout(() => {
+      toast('Waking up backend server (Render free tier cold start may take ~50s)...', 'info');
+    }, 4000);
+  }
+
+  const attemptFetch = async (targetUrl) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(targetUrl, { ...options, signal: options.signal || controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   try {
-    return await fetch(url, options);
+    let res = await attemptFetch(url);
+    if (isRemote && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      await new Promise(r => setTimeout(r, 2000));
+      res = await attemptFetch(url);
+    }
+    if (wakeupTimer) clearTimeout(wakeupTimer);
+    return res;
   } catch (err) {
+    if (wakeupTimer) clearTimeout(wakeupTimer);
     // If request failed due to host resolution (e.g. localhost [::1] on Windows), retry on alternate local host
     if (url.includes('localhost:5000')) {
       const altUrl = url.replace('localhost:5000', '127.0.0.1:5000');
       try {
-        return await fetch(altUrl, options);
+        return await attemptFetch(altUrl);
       } catch (_) {}
     } else if (url.includes('127.0.0.1:5000')) {
       const altUrl = url.replace('127.0.0.1:5000', 'localhost:5000');
       try {
-        return await fetch(altUrl, options);
+        return await attemptFetch(altUrl);
       } catch (_) {}
+    } else if (isRemote && err.name !== 'AbortError') {
+      await new Promise(r => setTimeout(r, 2000));
+      return await attemptFetch(url);
     }
     throw err;
   }
@@ -154,11 +188,13 @@ async function checkBackendHealth(customUrl = null) {
     ? ((typeof window !== 'undefined' && window.location && window.location.protocol !== 'file:' && window.location.origin) ? window.location.origin : '')
     : normalizeApiBaseUrl(rawBase);
   const url = isSameOrigin ? '/api/health' : `${baseUrl}/api/health`;
+  const isRemote = isRemoteBackendTarget(baseUrl);
+  const timeoutMs = isRemote ? 60000 : 5000;
   const startTime = Date.now();
 
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     let res;
     try {
       res = await fetch(url, {
@@ -166,6 +202,14 @@ async function checkBackendHealth(customUrl = null) {
         headers: { 'Accept': 'application/json' },
         signal: controller.signal
       });
+      if (isRemote && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        await new Promise(r => setTimeout(r, 2000));
+        res = await fetch(url, {
+          method: 'GET',
+          headers: { 'Accept': 'application/json' },
+          signal: controller.signal
+        });
+      }
     } catch (primaryErr) {
       if (baseUrl.includes('localhost:5000')) {
         const altUrl = url.replace('localhost:5000', '127.0.0.1:5000');
@@ -277,7 +321,7 @@ async function callGroqAI(prompt, systemInstruction = '', customModel = null) {
   // 1. Try Backend Flask Proxy (server holds GROQ_API_KEY securely in server environment)
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
     const proxyRes = await fetch(`${apiBase}/api/groq-chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -310,8 +354,8 @@ async function callGroqAI(prompt, systemInstruction = '', customModel = null) {
     }
   } catch (e) {
     console.warn("Backend Groq AI endpoint unreachable:", e);
-    const serverUrl = apiBase || 'http://localhost:5000';
-    toast(`Backend AI server unreachable. Please run 'python backend/app.py' on ${serverUrl}`, "error");
+    const serverUrl = getDisplayApiUrl();
+    toast(`Backend AI server unreachable on ${serverUrl}`, "error");
     return {
       success: false,
       error: `Backend AI server unreachable on ${serverUrl}`,

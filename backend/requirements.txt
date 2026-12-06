@@ -1,0 +1,1 @@
+-r ../smart-resume-ai-repo-master/backend/requirements.txt

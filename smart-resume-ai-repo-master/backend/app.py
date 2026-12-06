@@ -9,6 +9,19 @@ Guide: Mr. Neeraj Kushwah, Asst. Professor, CSE - AIML
 
 import sys
 import os
+import logging
+
+# Ensure stdout is line-buffered so logs stream immediately on Render
+try:
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+logging.basicConfig(
+    stream=sys.stdout,
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s'
+)
 
 # Ensure backend directory is in sys.path
 _current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -16,15 +29,16 @@ _parent_dir = os.path.dirname(_current_dir)
 if _current_dir not in sys.path:
     sys.path.insert(0, _current_dir)
 
-# Ensure local virtualenv site-packages are detected so running `python backend/app.py` from root works without manual venv activation
-for _site in [
-    os.path.join(_current_dir, '.venv', 'Lib', 'site-packages'),
-    os.path.join(_current_dir, '.venv', 'lib', f'python{sys.version_info.major}.{sys.version_info.minor}', 'site-packages'),
-    os.path.join(_parent_dir, '.venv', 'Lib', 'site-packages'),
-    os.path.join(_parent_dir, '.venv', 'lib', f'python{sys.version_info.major}.{sys.version_info.minor}', 'site-packages'),
-]:
-    if os.path.isdir(_site) and _site not in sys.path:
-        sys.path.insert(0, _site)
+# Ensure local virtualenv site-packages are detected only when running outside an active virtualenv
+if sys.prefix == sys.base_prefix:
+    for _site in [
+        os.path.join(_current_dir, '.venv', 'Lib', 'site-packages'),
+        os.path.join(_current_dir, '.venv', 'lib', f'python{sys.version_info.major}.{sys.version_info.minor}', 'site-packages'),
+        os.path.join(_parent_dir, '.venv', 'Lib', 'site-packages'),
+        os.path.join(_parent_dir, '.venv', 'lib', f'python{sys.version_info.major}.{sys.version_info.minor}', 'site-packages'),
+    ]:
+        if os.path.isdir(_site) and _site not in sys.path:
+            sys.path.insert(0, _site)
 
 # Auto-configure maintained CA certificate bundle (certifi) for OpenSSL / urllib
 try:
@@ -149,7 +163,7 @@ def get_gemini_api_key():
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 GROQ_API_KEY = (os.environ.get('GROQ_API_KEY') or os.environ.get('GROK_API_KEY') or os.environ.get('XAI_API_KEY') or '').strip()
 
-app = Flask(__name__, static_folder='../', static_url_path='')
+app = Flask(__name__, static_folder=_parent_dir, static_url_path='')
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 
 
@@ -228,6 +242,7 @@ def handle_not_found(e):
     return send_from_directory(app.static_folder, 'index.html')
 
 # ----------------- Health Check Route -----------------
+@app.route('/health', methods=['GET', 'OPTIONS'])
 @app.route('/api/health', methods=['GET', 'OPTIONS'])
 def health_check():
     """Health check endpoint to verify backend connectivity, database status, and AI configuration."""
