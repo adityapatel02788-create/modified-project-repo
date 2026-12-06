@@ -358,6 +358,7 @@ def get_smtp_config() -> dict:
 
     mailer = (
         os.environ.get('MAIL_MAILER') or
+        os.environ.get('MAIL_DRIVER') or
         os.environ.get('EMAIL_MAILER') or
         'smtp'
     ).strip().lower()
@@ -401,6 +402,7 @@ def get_smtp_config() -> dict:
     )
     from_addr = _first_non_placeholder_env(
         'MAIL_FROM_ADDRESS',
+        'SMTP_FROM_ADDRESS',
         'SMTP_FROM',
         'MAIL_DEFAULT_SENDER',
         'MAIL_FROM',
@@ -409,13 +411,14 @@ def get_smtp_config() -> dict:
     )
     from_name = _first_non_placeholder_env(
         'MAIL_FROM_NAME',
-        'EMAIL_FROM_NAME',
         'SMTP_FROM_NAME',
+        'EMAIL_FROM_NAME',
         default='Smart Resume AI'
     )
 
     encryption_raw = (
         os.environ.get('MAIL_ENCRYPTION') or
+        os.environ.get('SMTP_SECURE') or
         os.environ.get('EMAIL_ENCRYPTION') or
         ''
     ).strip().lower()
@@ -520,6 +523,7 @@ def get_email_api_config() -> dict:
         'EMAIL_FROM',
         'RESEND_FROM',
         'MAIL_FROM_ADDRESS',
+        'SMTP_FROM_ADDRESS',
         'SMTP_FROM',
         'MAIL_DEFAULT_SENDER',
         'MAIL_FROM',
@@ -527,8 +531,8 @@ def get_email_api_config() -> dict:
     )
     from_name = _first_non_placeholder_env(
         'MAIL_FROM_NAME',
-        'EMAIL_FROM_NAME',
         'SMTP_FROM_NAME',
+        'EMAIL_FROM_NAME',
         default='Smart Resume AI'
     )
 
@@ -578,8 +582,9 @@ def build_verification_email_bodies(code: str, recipient_name: str) -> tuple[str
 
 
 def _sanitize_mail_error(err_text: str, secrets_to_redact=None) -> str:
-    """Redacts sensitive credentials/codes from logs and diagnostic error strings."""
+    """Redacts sensitive credentials, codes, and connection-string passwords from logs and errors."""
     cleaned = str(err_text or '')
+    cleaned = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)([^@/\s]+)(@)', r'\1******\3', cleaned)
     for secret in (secrets_to_redact or []):
         if secret and len(str(secret)) >= 3:
             cleaned = cleaned.replace(str(secret), '******')
@@ -853,8 +858,9 @@ def dispatch_email(
         )
 
     # When EMAIL_API_KEY is configured and either MAIL_MAILER is auto or SMTP isn't configured, use Resend HTTPS API first
+    explicit_mailer = (os.environ.get('MAIL_MAILER') or os.environ.get('MAIL_DRIVER') or '').strip()
     use_resend_first = api_cfg['is_configured'] and (
-        mailer == 'auto' or not cfg['is_configured'] or not os.environ.get('MAIL_MAILER')
+        mailer == 'auto' or not cfg['is_configured'] or not explicit_mailer
     )
     if use_resend_first:
         sent, msg = send_via_resend_api(
