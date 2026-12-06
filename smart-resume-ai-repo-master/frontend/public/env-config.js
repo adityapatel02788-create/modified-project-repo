@@ -13,12 +13,15 @@
  *   Leave PRODUCTION_API_URL as "" so API requests use same-origin relative paths (/api/...).
  */
 window.__SMART_RESUME_CONFIG__ = {
-  PRODUCTION_API_URL: ""
+  PRODUCTION_API_URL: "https://modified-project-repo.onrender.com"
 };
 
 if (
+  typeof window !== "undefined" &&
   window.__SMART_RESUME_CONFIG__.PRODUCTION_API_URL &&
-  !window.__SMART_RESUME_API_BASE__
+  !window.__SMART_RESUME_API_BASE__ &&
+  window.location.port !== "5000" &&
+  window.location.hostname !== "modified-project-repo.onrender.com"
 ) {
   window.__SMART_RESUME_API_BASE__ = window.__SMART_RESUME_CONFIG__.PRODUCTION_API_URL;
 }

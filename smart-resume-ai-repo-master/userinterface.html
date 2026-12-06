@@ -133,8 +133,11 @@
       if (window.location.hostname === 'localhost') {
         return 'http://localhost:5000';
       }
-      if (window.location.hostname) {
+      if (window.location.hostname === 'modified-project-repo.onrender.com') {
         return '';
+      }
+      if (window.location.hostname) {
+        return 'https://modified-project-repo.onrender.com';
       }
     }
     return 'http://localhost:5000';
@@ -373,6 +376,25 @@
         });
         const data = await res.json().catch(() => null);
         if (res.ok && data && data.success) {
+          if (data.token && data.user && (data.autoVerified || data.requiresVerification === false)) {
+            let registeredUsers = [];
+            try {
+              registeredUsers = JSON.parse(localStorage.getItem('smart_resume_registered_users') || '[]');
+            } catch (err) {}
+            const newUser = {
+              id: data.user.id || `user_${Date.now()}`,
+              email: val,
+              name: nameVal,
+              role: data.user.role || "Candidate",
+              isVerified: true
+            };
+            const filtered = registeredUsers.filter(u => (u.email || '').toLowerCase() !== val);
+            filtered.push(newUser);
+            localStorage.setItem('smart_resume_registered_users', JSON.stringify(filtered));
+            localStorage.setItem("smart_resume_auth_user", JSON.stringify({ ...newUser, token: data.token }));
+            window.location.href = "index.html";
+            return;
+          }
           pendingUser = {
             email: val,
             name: nameVal,
@@ -386,7 +408,7 @@
           verifyEmailBadge.textContent = val;
           verifyCodeInput.value = "";
           authSubtitle.textContent = "Enter the 6-digit confirmation code to activate your account";
-          showInfo(`A 6-digit verification code has been dispatched to ${val}. Please check your inbox.`);
+          showInfo(data.message || `A 6-digit verification code has been dispatched to ${val}. Please check your inbox.`);
           return;
         } else {
           showError(data?.error || "Could not send verification email. Please check your email configuration.");

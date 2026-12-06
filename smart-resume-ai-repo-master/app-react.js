@@ -55,6 +55,7 @@ const COLOR_PALETTES = {
 // =========================================================
 const DEFAULT_BACKEND_PORT = 5000;
 const DEFAULT_BACKEND_URL = 'http://localhost:5000';
+const PRODUCTION_BACKEND_URL = 'https://modified-project-repo.onrender.com';
 
 function normalizeApiBaseUrl(url) {
   if (!url || typeof url !== 'string' || !url.trim()) return DEFAULT_BACKEND_URL;
@@ -98,8 +99,11 @@ function getApiBase() {
     if (window.location.hostname === 'localhost') {
       return 'http://localhost:5000';
     }
-    if (window.location.hostname) {
+    if (window.location.hostname === 'modified-project-repo.onrender.com') {
       return '';
+    }
+    if (window.location.hostname) {
+      return PRODUCTION_BACKEND_URL;
     }
   }
 
@@ -120,9 +124,15 @@ function setApiBase(url) {
   try {
     if (!url || !url.trim()) {
       localStorage.removeItem('smart_resume_api_base');
+      if (typeof window !== 'undefined') {
+        delete window.__SMART_RESUME_API_BASE__;
+      }
     } else {
       const normalized = normalizeApiBaseUrl(url);
       localStorage.setItem('smart_resume_api_base', normalized);
+      if (typeof window !== 'undefined') {
+        window.__SMART_RESUME_API_BASE__ = normalized;
+      }
     }
   } catch (_) {}
 }
