@@ -264,7 +264,9 @@ def health_check():
         db_status = "unhealthy"
 
     port = int(os.environ.get('PORT', 5000))
+    email_api_cfg = get_email_api_config()
     smtp_cfg = get_smtp_config()
+    mail_provider = 'resend_http' if email_api_cfg['is_configured'] else ('smtp' if smtp_cfg['is_configured'] else 'not_configured')
 
     is_healthy = (db_status == 'connected')
     return jsonify({
@@ -281,10 +283,16 @@ def health_check():
             'gemini_configured': bool(get_gemini_api_key())
         },
         'mail': {
+            'configured': bool(email_api_cfg['is_configured'] or smtp_cfg['is_configured']),
+            'provider': mail_provider,
+            'mailer': smtp_cfg['mailer'],
+            'email_api_configured': email_api_cfg['is_configured'],
             'smtp_configured': smtp_cfg['is_configured'],
             'host': smtp_cfg['host'] if not is_smtp_placeholder(smtp_cfg['host']) else 'Not Configured',
             'port': smtp_cfg['port'],
+            'encryption': smtp_cfg['encryption'],
             'user_configured': bool(smtp_cfg['user'] and not is_smtp_placeholder(smtp_cfg['user'])),
+            'from_configured': bool(smtp_cfg['from_addr'] and not is_smtp_placeholder(smtp_cfg['from_addr'])),
             'tls': smtp_cfg['use_tls']
         }
     }), (200 if is_healthy else 500)
@@ -311,8 +319,16 @@ def is_smtp_placeholder(val: str) -> bool:
         'your_app_password_here',
         'your_groq_api_key_here',
         'your_gemini_api_key_here',
+        'your_resend_api_key_here',
+        'your_email_api_key_here',
+        're_your_api_key_here',
         'your_password_here',
         'your_username_here',
+        'your_mail_host',
+        'your_smtp_host',
+        'your_mail_username',
+        'your_mail_password',
+        'your_email_address',
         'changeme',
         'placeholder'
     }
@@ -322,60 +338,126 @@ def is_smtp_placeholder(val: str) -> bool:
         return True
     return False
 
+def _first_non_placeholder_env(*keys: str, default: str = '') -> str:
+    """Returns the first non-empty env var value (preferring non-placeholder values)."""
+    first_non_empty = ''
+    for key in keys:
+        val = os.environ.get(key, '').strip()
+        if not val:
+            continue
+        if not first_non_empty:
+            first_non_empty = val
+        if not is_smtp_placeholder(val):
+            return val
+    return first_non_empty or default
+
 def get_smtp_config() -> dict:
     """Dynamically resolves SMTP configuration from server environment variables."""
     # Re-parse .env with override=True so runtime additions to .env take immediate effect
     load_dotenv_custom(override=True)
 
-    host = (
-        os.environ.get('SMTP_HOST') or 
-        os.environ.get('MAIL_SERVER') or 
-        os.environ.get('EMAIL_HOST') or 
-        os.environ.get('SMTP_SERVER') or 
-        ''
-    ).strip()
-    port_str = (
-        os.environ.get('SMTP_PORT') or 
-        os.environ.get('MAIL_PORT') or 
-        os.environ.get('EMAIL_PORT') or 
-        '587'
-    ).strip()
+    mailer = (
+        os.environ.get('MAIL_MAILER') or
+        os.environ.get('EMAIL_MAILER') or
+        'smtp'
+    ).strip().lower()
+
+    host = _first_non_placeholder_env(
+        'MAIL_HOST',
+        'SMTP_HOST',
+        'MAIL_SERVER',
+        'EMAIL_HOST',
+        'SMTP_SERVER',
+    )
+    port_raw = _first_non_placeholder_env(
+        'MAIL_PORT',
+        'SMTP_PORT',
+        'EMAIL_PORT',
+        default='587'
+    )
+    port_valid = True
     try:
-        port = int(port_str)
+        port = int(port_raw)
+        if port < 1 or port > 65535:
+            port_valid = False
+            port = 587
     except ValueError:
+        port_valid = False
         port = 587
 
-    user = (
-        os.environ.get('SMTP_USER') or 
-        os.environ.get('MAIL_USERNAME') or 
-        os.environ.get('EMAIL_HOST_USER') or 
-        os.environ.get('SMTP_USERNAME') or 
-        os.environ.get('MAIL_USER') or 
+    user = _first_non_placeholder_env(
+        'MAIL_USERNAME',
+        'SMTP_USER',
+        'EMAIL_HOST_USER',
+        'SMTP_USERNAME',
+        'MAIL_USER',
+    )
+    password = _first_non_placeholder_env(
+        'MAIL_PASSWORD',
+        'SMTP_PASSWORD',
+        'EMAIL_HOST_PASSWORD',
+        'SMTP_PASS',
+        'MAIL_PASS',
+    )
+    from_addr = _first_non_placeholder_env(
+        'MAIL_FROM_ADDRESS',
+        'SMTP_FROM',
+        'MAIL_DEFAULT_SENDER',
+        'MAIL_FROM',
+        'EMAIL_FROM',
+        'DEFAULT_FROM_EMAIL',
+    )
+    from_name = _first_non_placeholder_env(
+        'MAIL_FROM_NAME',
+        'EMAIL_FROM_NAME',
+        'SMTP_FROM_NAME',
+        default='Smart Resume AI'
+    )
+
+    encryption_raw = (
+        os.environ.get('MAIL_ENCRYPTION') or
+        os.environ.get('EMAIL_ENCRYPTION') or
         ''
-    ).strip()
-    password = (
-        os.environ.get('SMTP_PASSWORD') or 
-        os.environ.get('MAIL_PASSWORD') or 
-        os.environ.get('EMAIL_HOST_PASSWORD') or 
-        os.environ.get('SMTP_PASS') or 
-        os.environ.get('MAIL_PASS') or 
-        ''
-    ).strip()
-    from_addr = (
-        os.environ.get('SMTP_FROM') or 
-        os.environ.get('MAIL_DEFAULT_SENDER') or 
-        os.environ.get('MAIL_FROM') or 
-        os.environ.get('EMAIL_FROM') or 
-        os.environ.get('DEFAULT_FROM_EMAIL') or 
-        ''
-    ).strip()
-    use_tls_str = (
-        os.environ.get('SMTP_USE_TLS') or 
-        os.environ.get('MAIL_USE_TLS') or 
-        os.environ.get('EMAIL_USE_TLS') or 
-        'true'
     ).strip().lower()
-    use_tls = use_tls_str in ('1', 'true', 'yes')
+    use_tls_raw = (
+        os.environ.get('SMTP_USE_TLS') or
+        os.environ.get('MAIL_USE_TLS') or
+        os.environ.get('EMAIL_USE_TLS') or
+        ''
+    ).strip().lower()
+
+    encryption_valid = True
+    if encryption_raw and not is_smtp_placeholder(encryption_raw):
+        if encryption_raw in ('tls', 'starttls', 'true', '1', 'yes'):
+            encryption = 'tls'
+            use_tls = True
+            use_ssl = False
+        elif encryption_raw in ('ssl', 'smtps'):
+            encryption = 'ssl'
+            use_tls = False
+            use_ssl = True
+        elif encryption_raw in ('none', 'false', '0', 'no', 'off', 'plain'):
+            encryption = 'none'
+            use_tls = False
+            use_ssl = False
+        else:
+            encryption = encryption_raw
+            encryption_valid = False
+            use_tls = (port != 465)
+            use_ssl = (port == 465)
+    elif use_tls_raw:
+        if use_tls_raw in ('1', 'true', 'yes'):
+            use_tls = (port != 465)
+            use_ssl = (port == 465)
+            encryption = 'ssl' if use_ssl else 'tls'
+        else:
+            use_tls = False
+            use_ssl = (port == 465)
+            encryption = 'ssl' if use_ssl else 'none'
+    else:
+        use_ssl = (port == 465)
+        use_tls = not use_ssl
+        encryption = 'ssl' if use_ssl else 'tls'
 
     # Google App Passwords are 16 letters, often copied with spaces like "abcd efgh ijkl mnop"
     # Remove any spaces so smtplib doesn't fail on Google's 4x4 grouping
@@ -389,6 +471,9 @@ def get_smtp_config() -> dict:
     elif not from_addr or is_smtp_placeholder(from_addr):
         from_addr = user or 'noreply@smartresume.ai'
 
+    if not from_name or is_smtp_placeholder(from_name):
+        from_name = 'Smart Resume AI'
+
     is_configured = bool(
         host and not is_smtp_placeholder(host) and
         user and not is_smtp_placeholder(user) and
@@ -396,12 +481,19 @@ def get_smtp_config() -> dict:
     )
 
     return {
+        'mailer': mailer,
         'host': host,
         'port': port,
+        'port_raw': port_raw,
+        'port_valid': port_valid,
         'user': user,
         'password': password,
         'from_addr': from_addr,
+        'from_name': from_name,
+        'encryption': encryption,
+        'encryption_valid': encryption_valid,
         'use_tls': use_tls,
+        'use_ssl': use_ssl,
         'is_configured': is_configured
     }
 
@@ -417,138 +509,315 @@ SMTP_USE_TLS = os.environ.get('SMTP_USE_TLS', 'true').lower() in ('1', 'true', '
 # Format: email -> {code_hash, salt, name, password_hash, password_salt, expires_at, last_sent_at, attempts, max_attempts}
 PENDING_VERIFICATIONS = {}
 
-def send_verification_email(to_email: str, code: str, recipient_name: str) -> tuple[bool, str]:
-    """Dispatches a 6-digit confirmation code via server-side SMTP with detailed diagnostics and secret redaction."""
-    cfg = get_smtp_config()
+def get_email_api_config() -> dict:
+    """Dynamically resolves HTTP Email API (Resend) configuration from server environment variables."""
+    load_dotenv_custom(override=True)
+    api_key = _first_non_placeholder_env(
+        'EMAIL_API_KEY',
+        'RESEND_API_KEY',
+    )
+    from_addr = _first_non_placeholder_env(
+        'EMAIL_FROM',
+        'RESEND_FROM',
+        'MAIL_FROM_ADDRESS',
+        'SMTP_FROM',
+        'MAIL_DEFAULT_SENDER',
+        'MAIL_FROM',
+        'DEFAULT_FROM_EMAIL',
+    )
+    from_name = _first_non_placeholder_env(
+        'MAIL_FROM_NAME',
+        'EMAIL_FROM_NAME',
+        'SMTP_FROM_NAME',
+        default='Smart Resume AI'
+    )
+
+    if not from_addr or is_smtp_placeholder(from_addr):
+        from_addr = 'onboarding@resend.dev'
+    if not from_name or is_smtp_placeholder(from_name):
+        from_name = 'Smart Resume AI'
+
+    is_configured = bool(api_key and not is_smtp_placeholder(api_key))
+    return {
+        'api_key': api_key,
+        'from_addr': from_addr,
+        'from_name': from_name,
+        'is_configured': is_configured
+    }
+
+
+def build_verification_email_bodies(code: str, recipient_name: str) -> tuple[str, str]:
+    """Builds plain-text and HTML verification email bodies."""
+    text_content = (
+        f"Hello {recipient_name},\n\n"
+        f"Your 6-digit verification code for Smart Resume AI is: {code}\n\n"
+        f"This code will expire in 15 minutes. If you did not request this code, please ignore this email.\n\n"
+        f"— The Smart Resume AI Team"
+    )
+    html_content = f"""
+    <html>
+    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #050609; color: #f3f4f6; padding: 24px;">
+      <div style="max-width: 520px; margin: 0 auto; background: #0b0e14; border: 1px solid #1e2433; border-radius: 8px; padding: 32px;">
+        <div style="margin-bottom: 20px;">
+          <h2 style="color: #f59e0b; margin: 0 0 6px 0; font-size: 20px;">Smart Resume AI Builder</h2>
+          <p style="color: #94a3b8; font-size: 13px; margin: 0;">Account Email Verification</p>
+        </div>
+        <p style="font-size: 14px; line-height: 1.6; color: #e2e8f0;">Hello {recipient_name},</p>
+        <p style="font-size: 14px; line-height: 1.6; color: #cbd5e1;">Please use the following 6-digit confirmation code to verify your email address and activate your account:</p>
+        <div style="text-align: center; margin: 28px 0;">
+          <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #f59e0b; background: #11151d; padding: 14px 28px; border-radius: 6px; border: 1px dashed rgba(245, 158, 11, 0.5);">{code}</span>
+        </div>
+        <p style="font-size: 13px; color: #94a3b8; line-height: 1.5;">This security code expires in <strong>15 minutes</strong> and can only be used once. Never share this code with anyone.</p>
+        <hr style="border: none; border-top: 1px solid #1e2433; margin: 24px 0;" />
+        <p style="font-size: 12px; color: #64748b; margin: 0;">If you did not initiate this request, you can safely ignore this email.</p>
+      </div>
+    </body>
+    </html>
+    """
+    return text_content, html_content
+
+
+def _sanitize_mail_error(err_text: str, secrets_to_redact=None) -> str:
+    """Redacts sensitive credentials/codes from logs and diagnostic error strings."""
+    cleaned = str(err_text or '')
+    for secret in (secrets_to_redact or []):
+        if secret and len(str(secret)) >= 3:
+            cleaned = cleaned.replace(str(secret), '******')
+    return cleaned
+
+
+def send_via_resend_api(
+    to_email: str,
+    subject: str,
+    text_content: str,
+    html_content: str,
+    api_key: str,
+    from_addr: str,
+    from_name: str = 'Smart Resume AI',
+    redact_secrets=None
+) -> tuple[bool, str]:
+    """Dispatches an email via Resend HTTPS API (works on Render free tier)."""
+    masked_to = mask_email(to_email)
+    sender_label = from_name or 'Smart Resume AI'
+    formatted_from = f"{sender_label} <{from_addr}>" if '<' not in from_addr else from_addr
+    secrets_list = [api_key] + list(redact_secrets or [])
+
+    payload = json.dumps({
+        'from': formatted_from,
+        'to': [to_email],
+        'subject': subject,
+        'text': text_content,
+        'html': html_content
+    }).encode('utf-8')
+
+    req = urllib.request.Request(
+        'https://api.resend.com/emails',
+        data=payload,
+        headers={
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+            'User-Agent': 'SmartResumeAI/1.0'
+        },
+        method='POST'
+    )
+
+    try:
+        print(f"[RESEND] Dispatching email to '{masked_to}' via HTTPS API...", flush=True)
+        with urllib.request.urlopen(req, context=get_ssl_context(), timeout=15) as resp:
+            resp.read()
+        print(f"[RESEND] Email successfully delivered to '{masked_to}'.", flush=True)
+        return True, "Verification email dispatched successfully."
+    except urllib.error.HTTPError as e:
+        err_msg = e.reason
+        try:
+            body = e.read().decode('utf-8', errors='ignore')
+            parsed = json.loads(body)
+            err_msg = parsed.get('message') or parsed.get('error') or err_msg
+        except Exception:
+            pass
+        err_msg = _sanitize_mail_error(err_msg, secrets_list)
+        print(f"[RESEND] HTTP {e.code} sending to '{masked_to}': {err_msg}", flush=True)
+        if e.code == 401:
+            return False, "Email delivery failed: Invalid EMAIL_API_KEY (Resend API key). Please verify your key in server environment variables."
+        if e.code == 403:
+            return False, f"Email delivery failed: Resend rejected sender/recipient ({err_msg}). Verify your domain or EMAIL_FROM address in Resend."
+        if e.code == 429:
+            return False, "Email delivery failed: Email provider rate limit exceeded. Please wait a moment and try again."
+        return False, f"Email delivery failed via Resend API ({e.code}): {err_msg}"
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ssl.SSLError, OSError) as e:
+        err_str = _sanitize_mail_error(e, secrets_list)
+        print(f"[RESEND] Network/TLS error sending to '{masked_to}': {err_str}", flush=True)
+        return False, "Email delivery failed: Could not connect to Resend HTTPS email service. Please try again."
+    except Exception as e:
+        err_str = _sanitize_mail_error(e, secrets_list)
+        print(f"[RESEND] Unexpected error sending to '{masked_to}' ({type(e).__name__}): {err_str}", flush=True)
+        return False, "Email delivery failed: Unexpected error dispatching verification email."
+
+
+def validate_smtp_config(cfg: dict) -> list[str]:
+    """Validates resolved SMTP settings and returns human-readable missing/invalid fields."""
+    missing = []
+    if not cfg.get('host') or is_smtp_placeholder(cfg['host']):
+        missing.append('MAIL_HOST (or SMTP_HOST)')
+    if not cfg.get('port_valid', True):
+        missing.append(f"MAIL_PORT (invalid port '{cfg.get('port_raw')}')")
+    if not cfg.get('encryption_valid', True):
+        missing.append(f"MAIL_ENCRYPTION (unsupported '{cfg.get('encryption')}', use tls/ssl/none)")
+
+    host = (cfg.get('host') or '').lower()
+    user = cfg.get('user') or ''
+    password = cfg.get('password') or ''
+    is_local_relay = host in ('localhost', '127.0.0.1', '::1')
+    if (not is_local_relay or user or password):
+        if is_smtp_placeholder(user):
+            missing.append('MAIL_USERNAME (or SMTP_USER)')
+        if is_smtp_placeholder(password):
+            missing.append('MAIL_PASSWORD (or SMTP_PASSWORD)')
+    return missing
+
+
+def send_via_smtp(
+    to_email: str,
+    subject: str,
+    text_content: str,
+    html_content: str,
+    cfg: dict,
+    redact_secrets=None,
+    include_detail: bool = False
+) -> tuple[bool, str]:
+    """Dispatches an email using validated SMTP settings (TLS/SSL/none)."""
     host = cfg['host']
     port = cfg['port']
     user = cfg['user']
     password = cfg['password']
     from_addr = cfg['from_addr']
+    from_name = cfg.get('from_name') or 'Smart Resume AI'
     use_tls = cfg['use_tls']
+    use_ssl = cfg.get('use_ssl', port == 465)
 
     masked_to = mask_email(to_email)
     masked_user = mask_email(user) if user and not is_smtp_placeholder(user) else '(not set)'
+    extra_secrets = list(redact_secrets or [])
 
-    # 1. Check if SMTP host is configured
-    if not host or is_smtp_placeholder(host):
-        print("[SMTP] Dispatch aborted: SMTP_HOST is not configured in server environment.", flush=True)
-        return False, "SMTP email service is not configured. Please set SMTP credentials in your server .env file to enable registration."
-
-    # 2. Check if credentials are placeholders or missing (e.g. your_email@gmail.com)
-    # Remote mail providers (such as Gmail) strictly require valid authentication credentials.
-    is_local_relay = host.lower() in ('localhost', '127.0.0.1', '::1')
-    if (not is_local_relay or user or password) and (is_smtp_placeholder(user) or is_smtp_placeholder(password)):
+    missing_fields = validate_smtp_config(cfg)
+    if missing_fields:
         user_diag = masked_user if user and not is_smtp_placeholder(user) else '[MISSING]'
         pwd_diag = '[SET]' if password and not is_smtp_placeholder(password) else '[MISSING]'
-        print(f"[SMTP] Dispatch aborted: SMTP credentials missing or placeholder on host '{host}:{port}' (SMTP_USER: {user_diag}, SMTP_PASSWORD: {pwd_diag}). For Gmail SMTP, configure SMTP_USER with your Gmail address and SMTP_PASSWORD with a 16-character Google App Password (requires 2-Step Verification) in your server .env file.", flush=True)
-        return False, "SMTP credentials are not configured. Please set SMTP_USER and SMTP_PASSWORD in your server .env file to enable registration."
+        print(
+            f"[SMTP] Dispatch aborted: Invalid/missing SMTP configuration ({', '.join(missing_fields)}; "
+            f"MAIL_USERNAME: {user_diag}, MAIL_PASSWORD: {pwd_diag}).",
+            flush=True
+        )
+        return False, (
+            f"Email/SMTP credentials are not configured ({', '.join(missing_fields)}). "
+            "Please set MAIL_HOST, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD, MAIL_ENCRYPTION, and MAIL_FROM_ADDRESS "
+            "(or SMTP_* / EMAIL_API_KEY) in your server .env file to enable registration."
+        )
 
     server = None
     try:
         msg = MIMEMultipart('alternative')
-        msg['Subject'] = 'Your Smart Resume AI Verification Code'
-        msg['From'] = f"Smart Resume AI <{from_addr}>" if '<' not in from_addr else from_addr
+        msg['Subject'] = subject
+        msg['From'] = f"{from_name} <{from_addr}>" if '<' not in from_addr else from_addr
         msg['To'] = to_email
 
-        text_content = (
-            f"Hello {recipient_name},\n\n"
-            f"Your 6-digit verification code for Smart Resume AI is: {code}\n\n"
-            f"This code will expire in 15 minutes. If you did not request this code, please ignore this email.\n\n"
-            f"— The Smart Resume AI Team"
-        )
-        html_content = f"""
-        <html>
-        <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #050609; color: #f3f4f6; padding: 24px;">
-          <div style="max-width: 520px; margin: 0 auto; background: #0b0e14; border: 1px solid #1e2433; border-radius: 8px; padding: 32px;">
-            <div style="margin-bottom: 20px;">
-              <h2 style="color: #f59e0b; margin: 0 0 6px 0; font-size: 20px;">Smart Resume AI Builder</h2>
-              <p style="color: #94a3b8; font-size: 13px; margin: 0;">Account Email Verification</p>
-            </div>
-            <p style="font-size: 14px; line-height: 1.6; color: #e2e8f0;">Hello {recipient_name},</p>
-            <p style="font-size: 14px; line-height: 1.6; color: #cbd5e1;">Please use the following 6-digit confirmation code to verify your email address and activate your account:</p>
-            <div style="text-align: center; margin: 28px 0;">
-              <span style="display: inline-block; font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #f59e0b; background: #11151d; padding: 14px 28px; border-radius: 6px; border: 1px dashed rgba(245, 158, 11, 0.5);">{code}</span>
-            </div>
-            <p style="font-size: 13px; color: #94a3b8; line-height: 1.5;">This security code expires in <strong>15 minutes</strong> and can only be used once. Never share this code with anyone.</p>
-            <hr style="border: none; border-top: 1px solid #1e2433; margin: 24px 0;" />
-            <p style="font-size: 12px; color: #64748b; margin: 0;">If you did not initiate this request, you can safely ignore this email.</p>
-          </div>
-        </body>
-        </html>
-        """
         msg.attach(MIMEText(text_content, 'plain'))
         msg.attach(MIMEText(html_content, 'html'))
 
         # Strictly verified TLS context with certifi trust store
         ssl_ctx = get_ssl_context()
 
-        # Connect with timeout
-        if port == 465 or (not use_tls and port == 465):
+        # Connect with timeout using configured encryption (ssl, tls/starttls, or none)
+        if use_ssl:
             print(f"[SMTP] Connecting to SSL mail server {host}:{port}...", flush=True)
             server = smtplib.SMTP_SSL(host, port, context=ssl_ctx, timeout=15)
+            server.ehlo()
         else:
-            print(f"[SMTP] Connecting to mail server {host}:{port} (TLS={use_tls})...", flush=True)
+            print(f"[SMTP] Connecting to mail server {host}:{port} (encryption={cfg.get('encryption', 'tls')})...", flush=True)
             server = smtplib.SMTP(host, port, timeout=15)
+            server.ehlo()
             if use_tls:
                 server.starttls(context=ssl_ctx)
+                server.ehlo()
 
         if user and password:
             print(f"[SMTP] Authenticating with mail server as '{masked_user}'...", flush=True)
             server.login(user, password)
 
-        print(f"[SMTP] Dispatching verification email to '{masked_to}' via {host}:{port}...", flush=True)
+        print(f"[SMTP] Dispatching email to '{masked_to}' via {host}:{port}...", flush=True)
         server.sendmail(from_addr, [to_email], msg.as_string())
         server.quit()
         server = None
-        print(f"[SMTP] Verification email successfully delivered to '{masked_to}'.", flush=True)
+        print(f"[SMTP] Email successfully delivered to '{masked_to}'.", flush=True)
         return True, "Verification email dispatched successfully."
 
     except smtplib.SMTPAuthenticationError as e:
-        code_err = getattr(e, 'smtp_code', '535')
-        resp_err = getattr(e, 'smtp_error', b'').decode('utf-8', errors='ignore') if isinstance(getattr(e, 'smtp_error', b''), bytes) else str(getattr(e, 'smtp_error', ''))
+        code_err = getattr(e, 'smtp_code', 535)
+        raw_resp = getattr(e, 'smtp_error', b'')
+        resp_err = raw_resp.decode('utf-8', errors='ignore') if isinstance(raw_resp, bytes) else str(raw_resp)
+        resp_err = _sanitize_mail_error(resp_err, [password] + extra_secrets)
         print(f"[SMTP] Authentication failed on {host}:{port} for '{masked_user}' (code: {code_err}): {resp_err}", flush=True)
         if 'gmail' in host.lower():
-            return False, "Email delivery failed: Gmail SMTP authentication was rejected. Please verify that 2-Step Verification is active on your Google Account and that SMTP_PASSWORD is a valid 16-character Google App Password (not your standard account password)."
-        return False, "Email delivery failed: SMTP authentication rejected by the mail server. Please verify SMTP_USER and SMTP_PASSWORD."
+            base_msg = "Email delivery failed: Gmail SMTP authentication was rejected. Please verify that 2-Step Verification is active on your Google Account and that MAIL_PASSWORD / SMTP_PASSWORD is a valid 16-character Google App Password (not your standard account password)."
+        else:
+            base_msg = "Email delivery failed: SMTP authentication rejected by the mail server. Please verify MAIL_USERNAME / SMTP_USER and MAIL_PASSWORD / SMTP_PASSWORD."
+        return False, f"{base_msg} [SMTP {code_err}: {resp_err}]" if include_detail and resp_err else base_msg
 
     except smtplib.SMTPConnectError as e:
-        print(f"[SMTP] Could not connect to mail server at {host}:{port}: {e}", flush=True)
-        return False, f"Email delivery failed: Could not connect to mail server at {host}:{port}. Please check your network and port settings."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] Could not connect to mail server at {host}:{port}: {err_str}", flush=True)
+        base_msg = f"Email delivery failed: Could not connect to mail server at {host}:{port}. Please check your network, host, and port settings."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
 
     except smtplib.SMTPServerDisconnected as e:
-        print(f"[SMTP] Mail server at {host}:{port} disconnected unexpectedly: {e}", flush=True)
-        return False, f"Email delivery failed: The mail server at {host}:{port} disconnected unexpectedly."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] Mail server at {host}:{port} disconnected unexpectedly: {err_str}", flush=True)
+        base_msg = f"Email delivery failed: The mail server at {host}:{port} disconnected unexpectedly."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
 
     except smtplib.SMTPRecipientsRefused as e:
-        print(f"[SMTP] Recipient address '{masked_to}' refused by {host}:{port}: {e}", flush=True)
-        return False, "Email delivery failed: The destination email address was rejected by the mail server. Please ensure the email address is valid."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] Recipient address '{masked_to}' refused by {host}:{port}: {err_str}", flush=True)
+        base_msg = "Email delivery failed: The destination email address was rejected by the mail server. Please ensure the email address is valid."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
 
     except smtplib.SMTPSenderRefused as e:
-        print(f"[SMTP] Sender address refused by {host}:{port}: {e}", flush=True)
-        return False, "Email delivery failed: The sender email address was rejected by the mail server. Please ensure SMTP_FROM matches your authorized sending account."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] Sender address refused by {host}:{port}: {err_str}", flush=True)
+        base_msg = "Email delivery failed: The sender email address was rejected by the mail server. Please ensure MAIL_FROM_ADDRESS / SMTP_FROM matches your authorized sending account."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
+
+    except smtplib.SMTPException as e:
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] SMTP protocol error on {host}:{port}: {err_str}", flush=True)
+        base_msg = f"Email delivery failed: SMTP error on {host}:{port}."
+        return False, f"{base_msg} [{type(e).__name__}: {err_str}]" if include_detail else base_msg
 
     except (ssl.SSLError, ssl.CertificateError) as e:
-        print(f"[SMTP] TLS certificate verification error connecting to {host}:{port}: {e}", flush=True)
-        return False, "Email delivery failed: A secure TLS connection could not be established with the mail server."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] TLS certificate verification error connecting to {host}:{port}: {err_str}", flush=True)
+        base_msg = "Email delivery failed: A secure TLS/SSL connection could not be established with the mail server."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
 
     except (socket.timeout, TimeoutError) as e:
         print(f"[SMTP] Connection to {host}:{port} timed out after 15s", flush=True)
         return False, f"Email delivery failed: Connection to mail server ({host}:{port}) timed out. Please check firewall or port settings."
 
     except (socket.gaierror, OSError) as e:
-        print(f"[SMTP] Network or DNS resolution error connecting to {host}:{port}: {e}", flush=True)
-        return False, f"Email delivery failed: Could not resolve or reach mail server at {host}:{port}. Please check server network connection and DNS settings."
+        err_str = _sanitize_mail_error(e, [password] + extra_secrets)
+        print(f"[SMTP] Network or DNS resolution error connecting to {host}:{port}: {err_str}", flush=True)
+        base_msg = f"Email delivery failed: Could not resolve or reach mail server at {host}:{port}. Please check server network connection and DNS settings."
+        return False, f"{base_msg} [{err_str}]" if include_detail else base_msg
 
     except Exception as e:
         # Redact secrets from error message before logging
         err_str = str(e)
         if password:
             err_str = err_str.replace(password, '******')
-        if code:
-            err_str = err_str.replace(code, '******')
+        err_str = _sanitize_mail_error(err_str, extra_secrets)
         print(f"[SMTP] Unexpected delivery error to '{masked_to}' via {host}:{port} ({type(e).__name__}): {err_str}", flush=True)
-        return False, f"Email delivery failed: Unable to send verification email through {host}. Please verify server SMTP configuration."
+        base_msg = f"Email delivery failed: Unable to send email through {host}. Please verify server SMTP configuration."
+        return False, f"{base_msg} [{type(e).__name__}: {err_str}]" if include_detail else base_msg
 
     finally:
         if server:
@@ -556,6 +825,69 @@ def send_verification_email(to_email: str, code: str, recipient_name: str) -> tu
                 server.close()
             except Exception:
                 pass
+
+
+def dispatch_email(
+    to_email: str,
+    subject: str,
+    text_content: str,
+    html_content: str,
+    redact_secrets=None,
+    include_detail: bool = False
+) -> tuple[bool, str]:
+    """Dispatches an email honoring MAIL_MAILER, Resend HTTP API, and SMTP settings."""
+    api_cfg = get_email_api_config()
+    cfg = get_smtp_config()
+    mailer = cfg.get('mailer', 'smtp')
+
+    if mailer not in ('smtp', 'resend', 'auto'):
+        return False, f"Email delivery failed: Unsupported MAIL_MAILER '{mailer}'. Set MAIL_MAILER=smtp (or 'resend' / 'auto')."
+
+    if mailer == 'resend':
+        if not api_cfg['is_configured']:
+            return False, "Email/SMTP credentials are not configured. MAIL_MAILER is set to 'resend' but EMAIL_API_KEY is missing."
+        return send_via_resend_api(
+            to_email, subject, text_content, html_content,
+            api_cfg['api_key'], api_cfg['from_addr'], api_cfg['from_name'],
+            redact_secrets=redact_secrets
+        )
+
+    # When EMAIL_API_KEY is configured and either MAIL_MAILER is auto or SMTP isn't configured, use Resend HTTPS API first
+    use_resend_first = api_cfg['is_configured'] and (
+        mailer == 'auto' or not cfg['is_configured'] or not os.environ.get('MAIL_MAILER')
+    )
+    if use_resend_first:
+        sent, msg = send_via_resend_api(
+            to_email, subject, text_content, html_content,
+            api_cfg['api_key'], api_cfg['from_addr'], api_cfg['from_name'],
+            redact_secrets=redact_secrets
+        )
+        if sent or not cfg['is_configured']:
+            return sent, msg
+        print("[MAIL] Resend API dispatch failed; attempting configured SMTP fallback...", flush=True)
+
+    return send_via_smtp(
+        to_email, subject, text_content, html_content, cfg,
+        redact_secrets=redact_secrets, include_detail=include_detail
+    )
+
+
+def send_verification_email(to_email: str, code: str, recipient_name: str) -> tuple[bool, str]:
+    """Dispatches a 6-digit confirmation code via configured email service."""
+    text_content, html_content = build_verification_email_bodies(code, recipient_name)
+    sent, msg = dispatch_email(
+        to_email,
+        'Your Smart Resume AI Verification Code',
+        text_content,
+        html_content,
+        redact_secrets=[code],
+        include_detail=False
+    )
+    if not sent and code:
+        err_str = msg
+        err_str = err_str.replace(code, '******')
+        return False, err_str
+    return sent, msg
 
 def is_valid_email(email: str) -> bool:
     """Strict RFC-compliant email validation with TLD verification."""
