@@ -272,6 +272,17 @@ app = Flask(__name__, static_folder=_parent_dir, static_url_path='')
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 
 
+CORS_ALLOWED_HEADERS = [
+    'Content-Type',
+    'Authorization',
+    'X-Requested-With',
+    'Accept',
+    'Origin',
+    'X-AI-API-Key',
+]
+CORS_ALLOWED_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
+
+
 def get_allowed_cors_origins() -> list[str]:
     raw = (os.environ.get('CORS_ORIGINS') or '*').strip()
     if not raw or raw == '*':
@@ -293,12 +304,31 @@ def _apply_cors_headers(response):
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Access-Control-Allow-Credentials'] = 'true'
         response.headers['Vary'] = 'Origin'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Requested-With, Accept, Origin, X-AI-API-Key'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = ', '.join(CORS_ALLOWED_HEADERS)
+    response.headers['Access-Control-Allow-Methods'] = ', '.join(CORS_ALLOWED_METHODS)
+    response.headers['Access-Control-Max-Age'] = '86400'
     return response
 
 
-CORS(app, resources={r"/api/*": {"origins": "*"}}, supports_credentials=False)
+_cors_origins_cfg = get_allowed_cors_origins()
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": "*" if "*" in _cors_origins_cfg else _cors_origins_cfg,
+            "methods": CORS_ALLOWED_METHODS,
+            "allow_headers": CORS_ALLOWED_HEADERS,
+            "max_age": 86400,
+        },
+        r"/health": {
+            "origins": "*" if "*" in _cors_origins_cfg else _cors_origins_cfg,
+            "methods": ["GET", "OPTIONS"],
+            "allow_headers": CORS_ALLOWED_HEADERS,
+            "max_age": 86400,
+        },
+    },
+    supports_credentials=("*" not in _cors_origins_cfg),
+)
 
 
 @app.before_request

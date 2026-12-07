@@ -4338,7 +4338,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
         if (onUpdateAiVerification) onUpdateAiVerification('failed', errorMsg);
       }
     } catch (err) {
-      const netMsg = `Could not reach backend proxy at ${currentBase}.`;
+      const netMsg = `Could not reach backend proxy at ${currentBase}. Confirm the backend is deployed/online and CORS allows X-AI-API-Key.`;
       setTestResult({
         success: false,
         msg: `⚠️ ${netMsg}`

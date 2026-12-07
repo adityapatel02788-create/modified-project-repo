@@ -33,7 +33,21 @@ def test_cors_preflight():
     assert res.status_code == 200
     assert res.headers.get('Access-Control-Allow-Origin') == '*'
     assert 'POST' in res.headers.get('Access-Control-Allow-Methods', '')
-    print("✓ test_cors_preflight PASSED")
+
+    vercel_origin = 'https://modified-project-repo-bwwj.vercel.app'
+    preflight = client.options(
+        '/api/groq-chat',
+        headers={
+            'Origin': vercel_origin,
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'content-type,x-ai-api-key',
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get('Access-Control-Allow-Origin') == vercel_origin
+    assert 'POST' in preflight.headers.get('Access-Control-Allow-Methods', '')
+    assert 'x-ai-api-key' in preflight.headers.get('Access-Control-Allow-Headers', '').lower()
+    print("✓ test_cors_preflight PASSED (Vercel origin, POST, and X-AI-API-Key allowed)")
 
 def test_ai_status():
     res = client.get('/api/ai/status')
