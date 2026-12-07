@@ -74,16 +74,22 @@ If your college lab or presentation system has Python installed:
    pip install -r requirements.txt
    ```
 
-2. **Configure Groq AI Key (Server-Side):**
+2. **Configure AI Provider Keys (Server-Side):**
    - Copy `.env.example` to `.env` in the root or `backend/` folder:
      ```bash
      cp .env.example .env
      ```
-   - Open `.env` and paste your Groq API key:
+   - Open `.env` and set the variable matching your provider (do **not** mix keys across providers):
      ```env
+     # For xAI Grok (https://console.x.ai/ — starts with xai-...)
+     XAI_API_KEY=xai_your_actual_key_here
+     XAI_MODEL=grok-4.7
+
+     # OR for Groq Cloud (https://console.groq.com/keys — starts with gsk_...)
      GROQ_API_KEY=gsk_your_actual_key_here
+     GROQ_MODEL=llama-3.3-70b-versatile
      ```
-   - Get a free key anytime from [Groq Console](https://console.groq.com/keys).
+   - Click **AI Settings -> Test AI Generation** in the app to run a real generation check (showing `"Key Configured"` alone does not prove billing credits or model permissions are active).
 
 3. **Start the Flask Backend Server:**
    ```bash

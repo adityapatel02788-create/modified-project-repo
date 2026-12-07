@@ -139,6 +139,39 @@ function setApiBase(url) {
 
 const API_BASE = getApiBase();
 const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+const XAI_DEFAULT_MODEL = 'grok-4.7';
+const OBSOLETE_XAI_MODELS = ['grok-beta', 'grok-2', 'grok-2-latest', 'grok-2-1212', 'grok-vision-beta'];
+
+function getSelectedAiModel(serverHealth = null) {
+  let saved = '';
+  try {
+    saved = (localStorage.getItem('groq_selected_model') || localStorage.getItem('smart_resume_groq_model') || '').trim();
+    if (OBSOLETE_XAI_MODELS.includes(saved.toLowerCase())) {
+      saved = XAI_DEFAULT_MODEL;
+      localStorage.setItem('groq_selected_model', saved);
+      localStorage.setItem('smart_resume_groq_model', saved);
+    }
+  } catch (_) {}
+
+  if (serverHealth && serverHealth.activeProvider === 'xai' && (!saved || !saved.toLowerCase().startsWith('grok'))) {
+    return serverHealth.defaultModel || XAI_DEFAULT_MODEL;
+  }
+  if (serverHealth && serverHealth.activeProvider === 'groq' && (!saved || saved.toLowerCase().startsWith('grok'))) {
+    return serverHealth.defaultModel || GROQ_DEFAULT_MODEL;
+  }
+  if (saved) return saved;
+  return (serverHealth && serverHealth.defaultModel) || GROQ_DEFAULT_MODEL;
+}
+
+function formatActionableAiError(status, data, fallbackMsg) {
+  const errType = data?.error_type || '';
+  const rawErr = data?.error || fallbackMsg || 'AI generation failed.';
+  if (status === 401 || errType === 'invalid_credentials') return `Invalid API Key (401): ${rawErr}`;
+  if (status === 403 || errType === 'forbidden') return `Forbidden Access (403): ${rawErr}`;
+  if (status === 404 || errType === 'model_unavailable') return `Model Unavailable (${status || 404}): ${rawErr}`;
+  if (status === 429 || errType === 'rate_limit') return `Rate Limit Exceeded (429): ${rawErr}`;
+  return rawErr;
+}
 
 function isRemoteBackendTarget(url) {
   const target = url || getDisplayApiUrl();
@@ -258,8 +291,13 @@ async function checkBackendHealth(customUrl = null) {
           port: data.port || DEFAULT_BACKEND_PORT,
           database: data.database || 'connected',
           groqConfigured: !!(data.ai && data.ai.groq_configured),
+          xaiConfigured: !!(data.ai && data.ai.xai_configured),
+          groqCloudConfigured: !!(data.ai && data.ai.groq_cloud_configured),
+          activeProvider: (data.ai && data.ai.active_provider) || 'none',
           keyStatus: (data.ai && data.ai.key_status) || 'Not Configured',
-          provider: (data.ai && data.ai.provider) || 'Groq Cloud AI (Llama 3.3 70B)',
+          xaiKeyStatus: (data.ai && data.ai.xai_key_status) || 'Not Configured',
+          groqKeyStatus: (data.ai && data.ai.groq_key_status) || 'Not Configured',
+          provider: (data.ai && data.ai.provider) || 'Not Configured',
           defaultModel: (data.ai && data.ai.default_model) || 'llama-3.3-70b-versatile',
           baseUrl: baseUrl,
           error: isDbConnected ? null : `Database reported issue: ${data.database}`
@@ -431,12 +469,12 @@ function toast(message, type = 'info') {
   }, 3200);
 }
 
-// Global Groq AI Connector routing via secure backend proxy
+// Global AI Connector (xAI Grok / Groq Cloud) routing via secure backend proxy
 async function callGroqAI(prompt, systemInstruction = '', customModel = null, fallbackType = 'summary', fallbackParams = {}) {
-  const model = customModel || localStorage.getItem('groq_selected_model') || localStorage.getItem('smart_resume_groq_model') || GROQ_DEFAULT_MODEL;
+  const model = customModel || getSelectedAiModel();
   const apiBase = getApiBase();
 
-  // 1. Try Backend Flask Proxy (server holds GROQ_API_KEY securely in server environment)
+  // Route through backend proxy (API keys stay exclusively server-side)
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 60000);
@@ -455,23 +493,25 @@ async function callGroqAI(prompt, systemInstruction = '', customModel = null, fa
     const data = await proxyRes.json().catch(() => null);
 
     if (proxyRes.ok && data && data.success && data.text) {
-      return { 
-        success: true, 
-        text: data.text.trim(), 
-        engine: data.engine || `Groq AI (${model})` 
+      return {
+        success: true,
+        text: data.text.trim(),
+        engine: data.engine || `AI (${data.model || model})`
       };
     }
 
-    if (data && data.error) {
-      toast(data.error, 'error');
-      return {
-        success: false,
-        error: data.error,
-        text: null
-      };
-    }
+    const msg = formatActionableAiError(proxyRes.status, data, `AI request failed (HTTP ${proxyRes.status}).`);
+    toast(msg, 'error');
+    return {
+      success: false,
+      status: proxyRes.status,
+      errorType: data?.error_type || null,
+      provider: data?.provider || null,
+      error: msg,
+      text: null
+    };
   } catch (e) {
-    console.warn("Backend Groq AI endpoint unreachable:", e);
+    console.warn("Backend AI endpoint unreachable:", e);
     const serverUrl = getDisplayApiUrl();
     toast(`Backend AI server unreachable on ${serverUrl}`, "error");
     return {
@@ -480,12 +520,6 @@ async function callGroqAI(prompt, systemInstruction = '', customModel = null, fa
       text: null
     };
   }
-
-  return {
-    success: false,
-    error: "Groq AI generation unavailable",
-    text: null
-  };
 }
 
 // Deterministic Smart Generative NLP Content Engine
@@ -4937,7 +4971,7 @@ function CoverLetterView({
     }
 
     setIsGenerating(true);
-    toast('Crafting tailored cover letter with Groq AI...', 'info');
+    toast('Crafting tailored cover letter with AI...', 'info');
 
     const expHighlight = (resume.experiences && resume.experiences.length > 0)
       ? `${resume.experiences[0].role} at ${resume.experiences[0].company}`
@@ -4953,7 +4987,8 @@ function CoverLetterView({
           role: role.trim(),
           candidate_name: resume.name || 'Candidate',
           skills: resume.skills || 'Full Stack Software Engineering',
-          experience_highlight: expHighlight
+          experience_highlight: expHighlight,
+          model: getSelectedAiModel()
         })
       });
 
@@ -4962,9 +4997,9 @@ function CoverLetterView({
       if (response.ok && data && data.success && data.cover_letter) {
         isCustomContentRef.current = true;
         setContent(data.cover_letter);
-        toast(`Cover letter generated with ${data.engine || 'Groq AI'}!`, 'success');
+        toast(`Cover letter generated with ${data.engine || 'AI'}!`, 'success');
       } else {
-        const errorMsg = data?.error || 'AI generation failed. Please ensure GROQ_API_KEY is configured on the server.';
+        const errorMsg = formatActionableAiError(response.status, data, 'AI generation failed. Check server XAI_API_KEY / GROQ_API_KEY configuration.');
         toast(errorMsg, 'error');
       }
     } catch (err) {
@@ -5057,9 +5092,10 @@ function CoverLetterView({
 function SettingsModal({
   onClose,
   backendHealth: initialHealth,
-  refreshBackendHealth
+  refreshBackendHealth,
+  onUpdateAiVerification
 }) {
-  const [model, setModel] = useState(() => localStorage.getItem('groq_selected_model') || localStorage.getItem('smart_resume_groq_model') || GROQ_DEFAULT_MODEL);
+  const [model, setModel] = useState(() => getSelectedAiModel(initialHealth));
   const [apiUrl, setApiUrl] = useState(() => {
     try {
       const saved = localStorage.getItem('smart_resume_api_base');
@@ -5070,7 +5106,7 @@ function SettingsModal({
   const [healthStatus, setHealthStatus] = useState(() => (
     initialHealth
       ? { loading: !initialHealth.checked, ...initialHealth }
-      : { loading: true, reachable: false, status: 'unreachable', groqConfigured: false, keyStatus: 'Checking...' }
+      : { loading: true, reachable: false, status: 'unreachable', groqConfigured: false, activeProvider: 'none', keyStatus: 'Checking...' }
   ));
   const [testResult, setTestResult] = useState(null);
   const [isChecking, setIsChecking] = useState(false);
@@ -5081,19 +5117,29 @@ function SettingsModal({
     setIsChecking(true);
     const targetUrl = urlToCheck !== null ? urlToCheck : apiUrl;
     const result = await checkBackendHealth(targetUrl);
-    setHealthStatus({
+    const updatedHealth = {
       loading: false,
       reachable: result.reachable,
       status: result.status || (result.reachable ? 'healthy' : 'unreachable'),
       groqConfigured: result.groqConfigured,
+      xaiConfigured: result.xaiConfigured,
+      groqCloudConfigured: result.groqCloudConfigured,
+      activeProvider: result.activeProvider || 'none',
       keyStatus: result.keyStatus || 'Not Configured',
+      xaiKeyStatus: result.xaiKeyStatus || 'Not Configured',
+      groqKeyStatus: result.groqKeyStatus || 'Not Configured',
+      defaultModel: result.defaultModel || GROQ_DEFAULT_MODEL,
       port: result.port || 5000,
       database: result.database || 'connected',
-      provider: result.provider || 'Groq Cloud AI (Llama 3.3 70B)',
+      provider: result.provider || 'Not Configured',
       latencyMs: result.latencyMs,
       baseUrl: result.baseUrl || targetUrl || getDisplayApiUrl(),
       error: result.error
-    });
+    };
+    setHealthStatus(updatedHealth);
+    if (result.reachable && result.activeProvider && result.activeProvider !== 'none') {
+      setModel(prev => getSelectedAiModel({ ...updatedHealth, defaultModel: updatedHealth.defaultModel }) || prev);
+    }
     setIsChecking(false);
     if (refreshBackendHealth) refreshBackendHealth();
   };
@@ -5161,7 +5207,7 @@ function SettingsModal({
   const handleTestConnection = async () => {
     setTestResult({
       testing: true,
-      msg: 'Testing backend Groq AI connection...'
+      msg: `Sending live test generation request (${model})...`
     });
 
     const currentBase = apiUrl || getApiBase();
@@ -5170,7 +5216,7 @@ function SettingsModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          prompt: 'Respond with "Groq AI connected successfully" in 5 words.',
+          prompt: 'Reply with "AI connected" in 2 words.',
           model: model
         })
       });
@@ -5178,22 +5224,30 @@ function SettingsModal({
       const data = await res.json().catch(() => null);
 
       if (res.ok && data && data.success) {
+        const okMsg = `✓ ${data.engine || 'AI'} verified! Live generation responded cleanly.`;
         setTestResult({
           success: true,
-          msg: `✓ ${data.engine || 'Groq AI'} connected successfully!`
+          status: 200,
+          msg: okMsg
         });
+        if (onUpdateAiVerification) onUpdateAiVerification('verified', null);
       } else {
-        const errorMsg = data?.error || 'GROQ_API_KEY is not configured on the server.';
+        const errorMsg = formatActionableAiError(res.status, data, 'AI API key is not configured on the server.');
         setTestResult({
           success: false,
+          status: res.status,
+          errorType: data?.error_type,
           msg: `⚠️ ${errorMsg}`
         });
+        if (onUpdateAiVerification) onUpdateAiVerification('failed', errorMsg);
       }
     } catch (err) {
+      const netMsg = `Could not reach server at ${currentBase}.`;
       setTestResult({
         success: false,
-        msg: `⚠️ Could not reach server at ${currentBase}. Please ensure 'python backend/app.py' is running on port 5000.`
+        msg: `⚠️ ${netMsg}`
       });
+      if (onUpdateAiVerification) onUpdateAiVerification('failed', netMsg);
     }
   };
 
@@ -5201,39 +5255,50 @@ function SettingsModal({
   const isUnhealthy = healthStatus.status === 'unhealthy';
   const isUnreachable = !healthStatus.loading && (healthStatus.status === 'unreachable' || (!healthStatus.reachable && !isUnhealthy));
   const isKeyMissing = isHealthy && !healthStatus.groqConfigured;
-  const isReady = isHealthy && healthStatus.groqConfigured;
+  const isKeyConfigured = isHealthy && healthStatus.groqConfigured;
+  const genVerified = testResult?.success === true || initialHealth?.generationStatus === 'verified';
+  const genFailed = testResult?.success === false || initialHealth?.generationStatus === 'failed';
+  const isReady = isKeyConfigured && genVerified;
 
   const badgeLabel = (isChecking || healthStatus.loading)
     ? 'Checking...'
     : isReady
-      ? '🟢 Healthy & Online'
-      : isKeyMissing
-        ? '⚠️ Online (Key Missing)'
-        : isUnhealthy
-          ? '⚠️ Backend Unhealthy'
-          : '🔴 Server Unreachable';
+      ? '🟢 AI Verified'
+      : (isKeyConfigured && genFailed)
+        ? `⚠️ AI Error (${testResult?.status || 'Failed'})`
+        : isKeyConfigured
+          ? '🟡 Key Configured (Untested)'
+          : isKeyMissing
+            ? '⚠️ Online (Key Missing)'
+            : isUnhealthy
+              ? '⚠️ Backend Unhealthy'
+              : '🔴 Server Unreachable';
 
   const badgeBg = isReady
     ? 'rgba(16, 185, 129, 0.15)'
-    : (isKeyMissing || isUnhealthy)
+    : (isKeyConfigured || isKeyMissing || isUnhealthy)
       ? 'rgba(245, 158, 11, 0.15)'
       : 'rgba(244, 63, 94, 0.15)';
 
   const badgeColor = isReady
     ? '#10b981'
-    : (isKeyMissing || isUnhealthy)
+    : (isKeyConfigured || isKeyMissing || isUnhealthy)
       ? '#f59e0b'
       : '#f43f5e';
 
   let descriptionText = '';
   if (isReady) {
-    descriptionText = `Backend running on port ${healthStatus.port} (${healthStatus.latencyMs}ms). Groq AI active (${healthStatus.keyStatus}). Database: ${healthStatus.database}.`;
+    descriptionText = `Backend running on port ${healthStatus.port} (${healthStatus.latencyMs}ms). ${healthStatus.provider} live generation verified (${healthStatus.keyStatus}). Database: ${healthStatus.database}.`;
+  } else if (isKeyConfigured && genFailed) {
+    descriptionText = `Backend online on port ${healthStatus.port}, key configured (${healthStatus.keyStatus}), but live generation failed: ${testResult?.msg || initialHealth?.generationError || 'Check billing, permissions, or model.'}`;
+  } else if (isKeyConfigured) {
+    descriptionText = `Backend online on port ${healthStatus.port} (${healthStatus.latencyMs}ms). Key configured (${healthStatus.keyStatus}) for ${healthStatus.provider}. Note: "Key Configured" does not confirm generation works — click "Test AI Generation" below to verify credits & model access.`;
   } else if (isKeyMissing) {
-    descriptionText = `Backend is reachable on port ${healthStatus.port} (${healthStatus.latencyMs}ms), but GROQ_API_KEY is not configured in .env. AI generation requires GROQ_API_KEY.`;
+    descriptionText = `Backend is reachable on port ${healthStatus.port} (${healthStatus.latencyMs}ms), but no XAI_API_KEY or GROQ_API_KEY is configured in server environment.`;
   } else if (isUnhealthy) {
     descriptionText = `Backend Unhealthy: Server was reached at ${healthStatus.baseUrl || apiUrl}, but reported issues: ${healthStatus.error || 'Server error'}. Check backend console logs.`;
   } else {
-    descriptionText = `Server Unreachable: Cannot connect to ${healthStatus.baseUrl || apiUrl}. The backend server is not running or the address is incorrect. Run 'python backend/app.py' from the project root to start it.`;
+    descriptionText = `Server Unreachable: Cannot connect to ${healthStatus.baseUrl || apiUrl}. The backend server is not running or the address is incorrect.`;
   }
 
   return /*#__PURE__*/React.createElement("div", {
@@ -5258,7 +5323,7 @@ function SettingsModal({
       color: 'var(--text-secondary)',
       marginBottom: '1rem'
     }
-  }, "Powered by Groq's high-speed LPU Inference Engine. All AI requests execute securely via your local Python Flask backend."), /*#__PURE__*/React.createElement("div", {
+  }, "Supports xAI Grok (XAI_API_KEY) and Groq Cloud (GROQ_API_KEY) as separate server-side providers."), /*#__PURE__*/React.createElement("div", {
     style: {
       padding: '0.9rem 1rem',
       background: 'rgba(255, 255, 255, 0.03)',
@@ -5416,17 +5481,23 @@ function SettingsModal({
     className: "form-select",
     value: model,
     onChange: e => setModel(e.target.value)
+  }, /*#__PURE__*/React.createElement("optgroup", {
+    label: "xAI Grok (Requires XAI_API_KEY)"
+  }, /*#__PURE__*/React.createElement("option", {
+    value: "grok-4.7"
+  }, "Grok 4.7 (xAI • Recommended)"), /*#__PURE__*/React.createElement("option", {
+    value: "grok-4.6"
+  }, "Grok 4.6 (xAI)"), /*#__PURE__*/React.createElement("option", {
+    value: "grok-4.5"
+  }, "Grok 4.5 (xAI)")), /*#__PURE__*/React.createElement("optgroup", {
+    label: "Groq Cloud (Requires GROQ_API_KEY)"
   }, /*#__PURE__*/React.createElement("option", {
     value: "llama-3.3-70b-versatile"
   }, "Llama 3.3 70B Versatile (Groq • Recommended)"), /*#__PURE__*/React.createElement("option", {
     value: "llama-3.1-8b-instant"
   }, "Llama 3.1 8B Instant (Groq • Ultra Fast)"), /*#__PURE__*/React.createElement("option", {
     value: "mixtral-8x7b-32768"
-  }, "Mixtral 8x7B (Groq • MoE 32k Context)"), /*#__PURE__*/React.createElement("option", {
-    value: "grok-beta"
-  }, "Grok Beta (xAI)"), /*#__PURE__*/React.createElement("option", {
-    value: "grok-2-latest"
-  }, "Grok 2 Latest (xAI)"))), /*#__PURE__*/React.createElement("div", {
+  }, "Mixtral 8x7B (Groq • MoE 32k Context)")))), /*#__PURE__*/React.createElement("div", {
     style: {
       marginTop: '1.25rem',
       display: 'flex',
@@ -5441,8 +5512,9 @@ function SettingsModal({
     }
   }, /*#__PURE__*/React.createElement("button", {
     className: "btn btn-secondary btn-sm",
+    disabled: testResult?.testing,
     onClick: handleTestConnection
-  }, "Test Backend Groq AI Generation")), testResult && /*#__PURE__*/React.createElement("div", {
+  }, testResult?.testing ? "Testing Live Generation..." : "Test AI Generation")), testResult && /*#__PURE__*/React.createElement("div", {
     style: {
       fontSize: '0.8rem',
       color: testResult.success ? '#10b981' : '#f59e0b',
@@ -6061,7 +6133,14 @@ function App() {
     reachable: false,
     status: 'unreachable',
     groqConfigured: false,
+    xaiConfigured: false,
+    groqCloudConfigured: false,
+    activeProvider: 'none',
+    provider: 'Not Configured',
+    defaultModel: GROQ_DEFAULT_MODEL,
     keyStatus: 'Checking...',
+    generationStatus: 'untested',
+    generationError: null,
     port: 5000,
     database: 'connected',
     baseUrl: DEFAULT_BACKEND_URL,
@@ -6070,17 +6149,38 @@ function App() {
 
   const refreshBackendHealth = useCallback(async () => {
     const res = await checkBackendHealth();
-    setBackendHealth({
-      checked: true,
-      reachable: res.reachable,
-      status: res.status || (res.reachable ? 'healthy' : 'unreachable'),
-      groqConfigured: res.groqConfigured,
-      keyStatus: res.keyStatus,
-      port: res.port || 5000,
-      database: res.database,
-      baseUrl: res.baseUrl,
-      error: res.error
+    setBackendHealth(prev => {
+      const updated = {
+        checked: true,
+        reachable: res.reachable,
+        status: res.status || (res.reachable ? 'healthy' : 'unreachable'),
+        groqConfigured: res.groqConfigured,
+        xaiConfigured: res.xaiConfigured,
+        groqCloudConfigured: res.groqCloudConfigured,
+        activeProvider: res.activeProvider || 'none',
+        provider: res.provider || 'Not Configured',
+        defaultModel: res.defaultModel || GROQ_DEFAULT_MODEL,
+        keyStatus: res.keyStatus,
+        generationStatus: res.groqConfigured ? prev.generationStatus : 'untested',
+        generationError: res.groqConfigured ? prev.generationError : null,
+        port: res.port || 5000,
+        database: res.database,
+        baseUrl: res.baseUrl,
+        error: res.error
+      };
+      if (res.reachable && res.activeProvider && res.activeProvider !== 'none') {
+        getSelectedAiModel(updated);
+      }
+      return updated;
     });
+  }, []);
+
+  const handleUpdateAiVerification = useCallback((status, err = null) => {
+    setBackendHealth(prev => ({
+      ...prev,
+      generationStatus: status,
+      generationError: err
+    }));
   }, []);
 
   useEffect(() => {
@@ -6433,12 +6533,16 @@ function App() {
   }, "✍️ Cover Letter")), /*#__PURE__*/React.createElement("div", {
     className: "navbar-actions"
   }, /*#__PURE__*/React.createElement("button", {
-    className: `backend-status-pill ${backendHealth.reachable ? (backendHealth.groqConfigured ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`,
+    className: `backend-status-pill ${backendHealth.reachable ? (backendHealth.generationStatus === 'verified' ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`,
     onClick: () => setShowSettingsModal(true),
     title: backendHealth.reachable
       ? (backendHealth.groqConfigured
-          ? `Backend Online (port ${backendHealth.port}) • Groq AI Ready`
-          : `Backend Online (port ${backendHealth.port}) • GROQ_API_KEY Missing in .env`)
+          ? (backendHealth.generationStatus === 'verified'
+              ? `Backend Online (port ${backendHealth.port}) • ${backendHealth.provider} Verified`
+              : backendHealth.generationStatus === 'failed'
+                ? `Backend Online (port ${backendHealth.port}) • Generation Error: ${backendHealth.generationError || 'Check Settings'}`
+                : `Backend Online (port ${backendHealth.port}) • Key Configured (Untested — click AI Settings to run test generation)`)
+          : `Backend Online (port ${backendHealth.port}) • No AI Key Configured`)
       : `Backend Offline (${backendHealth.baseUrl || getDisplayApiUrl()} unreachable) • Click for setup steps`
   }, /*#__PURE__*/React.createElement("span", {
     className: "status-dot"
@@ -6447,7 +6551,13 @@ function App() {
   }, !backendHealth.checked
     ? 'Connecting...'
     : (backendHealth.reachable
-        ? (backendHealth.groqConfigured ? 'AI Ready' : 'Key Missing')
+        ? (backendHealth.groqConfigured
+            ? (backendHealth.generationStatus === 'verified'
+                ? 'AI Verified'
+                : backendHealth.generationStatus === 'failed'
+                  ? 'AI Error'
+                  : 'Key Configured')
+            : 'Key Missing')
         : 'Backend Offline'))), /*#__PURE__*/React.createElement("button", {
     className: "btn-icon",
     title: "Toggle Light / Dark Mode",
@@ -6515,7 +6625,8 @@ function App() {
   })), showSettingsModal && /*#__PURE__*/React.createElement(SettingsModal, {
     onClose: () => setShowSettingsModal(false),
     backendHealth: backendHealth,
-    refreshBackendHealth: refreshBackendHealth
+    refreshBackendHealth: refreshBackendHealth,
+    onUpdateAiVerification: handleUpdateAiVerification
   }), reviewModalData && /*#__PURE__*/React.createElement(ReviewModal, {
     reviewData: reviewModalData,
     onClose: () => setReviewModalData(null)

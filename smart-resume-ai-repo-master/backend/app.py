@@ -105,6 +105,7 @@ import urllib.request
 import urllib.error
 import ssl
 import socket
+import requests
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 from database import get_db_connection, init_db, hash_password, verify_password
@@ -146,19 +147,123 @@ def get_ssl_context():
 # Ensure DB is initialized
 init_db()
 
-def get_groq_api_key():
-    val = (os.environ.get('GROQ_API_KEY') or os.environ.get('GROK_API_KEY') or os.environ.get('XAI_API_KEY') or '').strip()
+XAI_API_URL = 'https://api.x.ai/v1/chat/completions'
+GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions'
+OBSOLETE_XAI_MODELS = frozenset({
+    'grok-beta',
+    'grok-2',
+    'grok-2-latest',
+    'grok-2-1212',
+    'grok-vision-beta',
+})
+SUPPORTED_XAI_MODELS = ('grok-4.7', 'grok-4.6', 'grok-4.5')
+SUPPORTED_GROQ_MODELS = ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768')
+
+
+def _get_default_xai_model() -> str:
+    val = os.environ.get('XAI_MODEL', '').strip()
+    return val if val and val.lower() not in OBSOLETE_XAI_MODELS else 'grok-4.7'
+
+
+def _get_default_groq_model() -> str:
+    val = os.environ.get('GROQ_MODEL', '').strip()
+    return val or 'llama-3.3-70b-versatile'
+
+
+def _read_ai_env_var(var_name: str) -> str:
+    val = os.environ.get(var_name, '').strip()
     if not val or is_smtp_placeholder(val):
         load_dotenv_custom(override=False)
-        val = (os.environ.get('GROQ_API_KEY') or os.environ.get('GROK_API_KEY') or os.environ.get('XAI_API_KEY') or '').strip()
+        val = os.environ.get(var_name, '').strip()
     return '' if is_smtp_placeholder(val) else val
 
+
+def get_xai_api_key() -> str:
+    """Returns configured xAI Grok API key (XAI_API_KEY, GROK_API_KEY, or legacy xai- value in GROQ_API_KEY)."""
+    for var_name in ('XAI_API_KEY', 'GROK_API_KEY'):
+        val = _read_ai_env_var(var_name)
+        if val:
+            return val
+    legacy_groq = _read_ai_env_var('GROQ_API_KEY')
+    if legacy_groq.startswith('xai-'):
+        return legacy_groq
+    return ''
+
+
+def get_groq_api_key() -> str:
+    """Returns configured Groq Cloud API key (GROQ_API_KEY, excluding xai- keys routed to xAI)."""
+    val = _read_ai_env_var('GROQ_API_KEY')
+    if val.startswith('xai-'):
+        return ''
+    return val
+
+
 def get_gemini_api_key():
-    val = os.environ.get('GEMINI_API_KEY', '').strip()
-    if not val or is_smtp_placeholder(val):
-        load_dotenv_custom(override=False)
-        val = os.environ.get('GEMINI_API_KEY', '').strip()
-    return '' if is_smtp_placeholder(val) else val
+    return _read_ai_env_var('GEMINI_API_KEY')
+
+
+def _mask_secret_preview(val: str) -> str:
+    if not val:
+        return 'Not Configured'
+    if len(val) >= 12:
+        return f"{val[:6]}...{val[-4:]}"
+    return 'Configured'
+
+
+def _build_ai_status_payload() -> dict:
+    """Builds safe, non-secret status metadata for xAI Grok, Groq Cloud, and Gemini."""
+    xai_key = get_xai_api_key()
+    groq_key = get_groq_api_key()
+    gemini_key = get_gemini_api_key()
+
+    has_xai = bool(xai_key)
+    has_groq = bool(groq_key)
+    has_primary = has_xai or has_groq
+
+    if has_xai and not has_groq:
+        active_provider = 'xai'
+        provider_name = 'xAI Grok'
+        default_model = _get_default_xai_model()
+        active_masked = _mask_secret_preview(xai_key)
+    elif has_groq:
+        active_provider = 'groq'
+        provider_name = 'Groq Cloud AI (Llama 3.3 70B)'
+        default_model = _get_default_groq_model()
+        active_masked = _mask_secret_preview(groq_key)
+    elif gemini_key:
+        active_provider = 'gemini'
+        provider_name = 'Google Gemini'
+        default_model = 'gemini-1.5-flash'
+        active_masked = _mask_secret_preview(gemini_key)
+    else:
+        active_provider = 'none'
+        provider_name = 'Not Configured'
+        default_model = _get_default_groq_model()
+        active_masked = 'Not Configured'
+
+    return {
+        'configured': has_primary or bool(gemini_key),
+        'groq_configured': has_primary,
+        'xai_configured': has_xai,
+        'groq_cloud_configured': has_groq,
+        'active_provider': active_provider,
+        'provider': provider_name,
+        'default_model': default_model,
+        'supported_models': {
+            'xai': list(SUPPORTED_XAI_MODELS),
+            'groq': list(SUPPORTED_GROQ_MODELS),
+        },
+        'key_status': active_masked,
+        'xai_key_status': _mask_secret_preview(xai_key),
+        'groq_key_status': _mask_secret_preview(groq_key),
+        'gemini_configured': bool(gemini_key),
+        'verification_note': (
+            'API key is set on server. Run Test AI Generation to confirm billing credits, permissions, and model access.'
+            if has_primary else
+            'No AI API key configured. Set XAI_API_KEY (for xAI Grok) or GROQ_API_KEY (for Groq Cloud).'
+        ),
+    }
+
 
 GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
 GROQ_API_KEY = (os.environ.get('GROQ_API_KEY') or os.environ.get('GROK_API_KEY') or os.environ.get('XAI_API_KEY') or '').strip()
@@ -249,11 +354,6 @@ def health_check():
     if request.method == 'OPTIONS':
         return jsonify({'status': 'ok'}), 200
 
-    groq_key = get_groq_api_key()
-    has_groq = bool(groq_key)
-    masked_groq = f"{groq_key[:6]}...{groq_key[-4:]}" if (has_groq and len(groq_key) >= 12) else ("Configured" if has_groq else "Not Configured")
-    provider_name = "xAI Grok" if groq_key.startswith('xai-') else "Groq Cloud AI (Llama 3.3 70B)"
-
     db_status = "connected"
     try:
         conn = get_db_connection()
@@ -277,13 +377,7 @@ def health_check():
         'server': 'Smart Resume AI Backend (Flask)',
         'port': port,
         'database': db_status,
-        'ai': {
-            'groq_configured': has_groq,
-            'key_status': masked_groq,
-            'provider': provider_name,
-            'default_model': 'grok-beta' if groq_key.startswith('xai-') else 'llama-3.3-70b-versatile',
-            'gemini_configured': bool(get_gemini_api_key())
-        },
+        'ai': _build_ai_status_payload(),
         'mail': {
             'configured': email_configured,
             'verification_required': bool(email_configured and not skip_email_verif),
@@ -1428,105 +1522,213 @@ def save_cover_letter():
     conn.close()
     return jsonify({'success': True, 'id': letter_id})
 
-# ----------------- Groq & Gemini AI Integration Engine -----------------
-def call_groq_api(prompt, system_instruction=None, model='llama-3.3-70b-versatile'):
-    key = get_groq_api_key()
-    if not key:
-        return None, "GROQ_API_KEY is not configured on the server. Please set GROQ_API_KEY in the server environment or .env file to enable Groq AI generation."
-    
-    is_xai = key.startswith('xai-') or (model and 'grok' in str(model).lower())
-    if is_xai:
-        api_url = "https://api.x.ai/v1/chat/completions"
-        models_to_try = [model if (model and 'grok' in str(model).lower()) else "grok-beta", "grok-2-latest"]
-        provider_title = "xAI Grok"
-    else:
-        api_url = "https://api.groq.com/openai/v1/chat/completions"
-        primary_model = model or "llama-3.3-70b-versatile"
-        models_to_try = [primary_model]
-        for fallback in ('qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'):
-            if fallback not in models_to_try:
-                models_to_try.append(fallback)
-        provider_title = "Groq AI"
+# ----------------- xAI Grok, Groq Cloud & Gemini AI Integration Engine -----------------
+def _get_tls_verify_path():
+    try:
+        import certifi
+        cafile = certifi.where()
+        if cafile and os.path.isfile(cafile):
+            return cafile
+    except Exception:
+        pass
+    return True
+
+
+def _extract_provider_http_error(resp) -> str:
+    """Extracts a concise, safe upstream error reason from JSON or Cloudflare/HTML responses."""
+    raw_text = ''
+    try:
+        parsed = resp.json()
+        err_val = parsed.get('error')
+        if isinstance(err_val, dict):
+            msg = err_val.get('message') or err_val.get('error') or ''
+            code = err_val.get('code') or err_val.get('type') or ''
+            if msg and code:
+                return f"{msg} ({code})"
+            if msg:
+                return str(msg)
+        elif isinstance(err_val, str) and err_val.strip():
+            return err_val.strip()
+        for key in ('message', 'detail', 'error_description'):
+            if parsed.get(key):
+                return str(parsed[key])
+    except Exception:
+        pass
+
+    try:
+        raw_text = (resp.text or '').strip()
+    except Exception:
+        raw_text = ''
+
+    lower = raw_text.lower()
+    if 'cloudflare' in lower or 'cf-ray' in lower or 'error 1010' in lower:
+        return 'Blocked at upstream CDN/WAF edge (Cloudflare 403 Forbidden)'
+    if raw_text and not raw_text.startswith('<'):
+        return raw_text[:240]
+    return resp.reason or f"HTTP {resp.status_code}"
+
+
+def resolve_ai_provider_and_model(requested_model=None):
+    """
+    Explicitly routes xAI Grok keys/models to xAI and Groq keys/models to Groq.
+    Returns (provider_id, api_key, target_model, err_msg, err_status, err_type).
+    """
+    xai_key = get_xai_api_key()
+    groq_key = get_groq_api_key()
+    req_model = (requested_model or '').strip()
+    req_lower = req_model.lower()
+
+    if req_lower in OBSOLETE_XAI_MODELS:
+        return (
+            None, None, req_model,
+            f"xAI model '{req_model}' is retired and no longer supported. Select a current model such as '{_get_default_xai_model()}'.",
+            400,
+            'model_unavailable',
+        )
+
+    if req_lower.startswith('grok'):
+        if not xai_key:
+            return (
+                None, None, req_model,
+                f"XAI_API_KEY is not configured on the server for model '{req_model}'. Set XAI_API_KEY (or GROK_API_KEY) in server environment variables, or switch to a Groq model.",
+                503,
+                'not_configured',
+            )
+        return ('xai', xai_key, req_model, None, 200, None)
+
+    if req_model:
+        if not groq_key:
+            hint = f" Server currently has XAI_API_KEY configured — select '{_get_default_xai_model()}' instead, or set GROQ_API_KEY for Groq models." if xai_key else " Set GROQ_API_KEY in server environment variables."
+            return (
+                None, None, req_model,
+                f"GROQ_API_KEY is not configured on the server for Groq model '{req_model}'.{hint}",
+                503,
+                'not_configured',
+            )
+        return ('groq', groq_key, req_model, None, 200, None)
+
+    # No explicit model requested: pick active configured provider without cross-mixing endpoints
+    if xai_key and not groq_key:
+        return ('xai', xai_key, _get_default_xai_model(), None, 200, None)
+    if groq_key:
+        return ('groq', groq_key, _get_default_groq_model(), None, 200, None)
+
+    return (
+        None, None, None,
+        "GROQ_API_KEY is not configured on the server. Set XAI_API_KEY (for xAI Grok) or GROQ_API_KEY (for Groq Cloud) in server environment variables.",
+        503,
+        'not_configured',
+    )
+
+
+def call_provider_chat_completion(provider: str, api_key: str, target_model: str, prompt: str, system_instruction=None):
+    """
+    Calls either xAI Grok or Groq Cloud chat completions endpoint directly without retrying obsolete models.
+    Returns (content, error_message, http_status, error_type, used_model).
+    """
+    is_xai = (provider == 'xai')
+    api_url = XAI_API_URL if is_xai else GROQ_API_URL
+    provider_title = 'xAI Grok' if is_xai else 'Groq AI'
+    console_url = 'https://console.x.ai/' if is_xai else 'https://console.groq.com/keys'
 
     messages = []
     if system_instruction:
-        messages.append({"role": "system", "content": system_instruction})
-    messages.append({"role": "user", "content": prompt})
+        messages.append({'role': 'system', 'content': system_instruction})
+    messages.append({'role': 'user', 'content': prompt})
 
-    last_error = None
-    for attempt_model in models_to_try:
-        try:
-            payload = json.dumps({
-                "model": attempt_model,
-                "messages": messages,
-                "temperature": 0.4,
-                "max_tokens": 1200
-            }).encode('utf-8')
+    headers = {
+        'Authorization': f"Bearer {api_key}",
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'SmartResumeAI-Server/4.5',
+    }
+    payload = {
+        'model': target_model,
+        'messages': messages,
+        'temperature': 0.4,
+        'max_tokens': 1200,
+    }
 
-            req = urllib.request.Request(
-                api_url,
-                data=payload,
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "SmartResumeAI/1.0 (Windows; Python)"
-                }
+    try:
+        resp = requests.post(
+            api_url,
+            json=payload,
+            headers=headers,
+            timeout=25,
+            verify=_get_tls_verify_path(),
+        )
+    except requests.exceptions.Timeout:
+        detailed = f"Request to {provider_title} timed out (>25s)."
+        print(f"[AI] {provider_title} timeout on model '{target_model}'.", flush=True)
+        return None, detailed, 504, 'timeout', target_model
+    except requests.exceptions.SSLError as e:
+        err_clean = _sanitize_mail_error(e, [api_key])
+        if 'CERTIFICATE_VERIFY_FAILED' in err_clean:
+            detailed = (
+                f"TLS certificate verification error connecting to {provider_title}: {err_clean}. "
+                "Ensure CA bundle ('certifi') is installed and system trust store is valid."
             )
-            with urllib.request.urlopen(req, context=get_ssl_context(), timeout=20) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                content = result['choices'][0]['message']['content'].strip()
-                if content:
-                    return content, None
-        except urllib.error.HTTPError as e:
-            err_msg = ""
-            try:
-                body = e.read().decode('utf-8')
-                parsed = json.loads(body)
-                err_msg = parsed.get('error', {}).get('message', e.reason)
-            except Exception:
-                err_msg = e.reason
+        else:
+            detailed = f"TLS certificate verification error connecting to {provider_title}: {err_clean}"
+        print(f"[AI] {detailed}", flush=True)
+        return None, detailed, 502, 'tls_error', target_model
+    except requests.exceptions.RequestException as e:
+        err_clean = _sanitize_mail_error(e, [api_key])
+        detailed = f"Failed to reach {provider_title} API: {err_clean}"
+        print(f"[AI] {detailed}", flush=True)
+        return None, detailed, 502, 'network_error', target_model
 
-            # If 404 (model not enabled on this key/project), try next available model
-            if e.code == 404:
-                last_error = f"{provider_title} model '{attempt_model}' not accessible: {err_msg}"
-                continue
-
-            if e.code == 401:
-                detailed = f"Invalid API key provided for {provider_title}. Please verify your API key at {'https://console.x.ai/' if is_xai else 'https://console.groq.com/keys'}"
-            elif e.code == 429:
-                detailed = f"{provider_title} rate limit exceeded: {err_msg}"
-            else:
-                detailed = f"{provider_title} API error ({e.code}): {err_msg}"
-            print(f"{provider_title} HTTP error {e.code}: {detailed}")
-            return None, detailed
-        except urllib.error.URLError as e:
-            reason_str = str(e.reason) if hasattr(e, 'reason') else str(e)
-            if 'CERTIFICATE_VERIFY_FAILED' in reason_str or isinstance(getattr(e, 'reason', None), ssl.SSLError):
-                detailed = (
-                    f"TLS certificate verification error connecting to {provider_title}: {reason_str}. "
-                    "Ensure CA bundle ('certifi') is installed and system trust store is valid."
-                )
-            elif 'timed out' in reason_str or isinstance(getattr(e, 'reason', None), socket.timeout):
-                detailed = f"Network timeout while connecting to {provider_title} (>20s). Please check your internet connection."
-            elif 'getaddrinfo failed' in reason_str or 'NameResolutionError' in reason_str:
-                detailed = f"Network DNS resolution failed for {provider_title} ({api_url}). Please verify network connectivity."
-            else:
-                detailed = f"Failed to connect to {provider_title}: {reason_str}"
-            print(f"{provider_title} connection error:", detailed)
-            return None, detailed
-        except socket.timeout:
-            detailed = f"Network connection to {provider_title} timed out (>20s)."
-            print(detailed)
-            return None, detailed
-        except ssl.SSLError as e:
-            detailed = f"TLS certificate error connecting to {provider_title}: {str(e)}."
-            print(detailed)
-            return None, detailed
+    if resp.ok:
+        try:
+            result = resp.json()
+            content = result['choices'][0]['message']['content'].strip()
+            if content:
+                return content, None, 200, None, target_model
         except Exception as e:
-            print(f"{provider_title} call failed:", e)
-            return None, f"{provider_title} call failed: {str(e)}"
+            return None, f"{provider_title} returned malformed response: {e}", 502, 'malformed_response', target_model
+        return None, f"{provider_title} returned an empty response for model '{target_model}'.", 502, 'empty_response', target_model
 
-    return None, (last_error or f"No supported {provider_title} models were accessible with your API key.")
+    upstream_status = int(resp.status_code)
+    err_reason = _sanitize_mail_error(_extract_provider_http_error(resp), [api_key])
+
+    if upstream_status == 401:
+        error_type = 'invalid_credentials'
+        detailed = f"Invalid or expired API key for {provider_title} (HTTP 401): {err_reason}. Verify your key at {console_url}."
+    elif upstream_status == 403:
+        error_type = 'forbidden'
+        hint = (
+            f"Verify API key permissions, billing credits at {console_url}, and access to model '{target_model}'."
+            if is_xai else
+            f"Verify organization permissions and key scope at {console_url}."
+        )
+        detailed = f"{provider_title} denied access (HTTP 403 Forbidden): {err_reason}. {hint}"
+    elif upstream_status == 404 or (
+        upstream_status == 400 and any(w in err_reason.lower() for w in ('model', 'does not exist', 'not found', 'deprecated'))
+    ):
+        error_type = 'model_unavailable'
+        detailed = f"{provider_title} model '{target_model}' is unavailable or unsupported (HTTP {upstream_status}): {err_reason}."
+    elif upstream_status == 400:
+        error_type = 'bad_request'
+        detailed = f"{provider_title} rejected the request (HTTP 400): {err_reason}"
+    elif upstream_status == 429:
+        error_type = 'rate_limit'
+        detailed = f"{provider_title} rate limit or quota exceeded (HTTP 429): {err_reason}"
+    else:
+        error_type = 'provider_error'
+        detailed = f"{provider_title} API error (HTTP {upstream_status}): {err_reason}"
+
+    print(f"[AI] {provider_title} HTTP {upstream_status} ({error_type}) model='{target_model}': {detailed}", flush=True)
+    return None, detailed, upstream_status, error_type, target_model
+
+
+def call_groq_api(prompt, system_instruction=None, model=None):
+    """Backward-compatible wrapper returning (content, error_message)."""
+    provider, api_key, target_model, err_msg, _, _ = resolve_ai_provider_and_model(model)
+    if err_msg:
+        return None, err_msg
+    content, err, _, _, _ = call_provider_chat_completion(provider, api_key, target_model, prompt, system_instruction)
+    return content, err
+
 
 def call_gemini_api(prompt, system_instruction=None, api_key=None, model='gemini-1.5-flash'):
     key = api_key or get_gemini_api_key()
@@ -1543,108 +1745,165 @@ def call_gemini_api(prompt, system_instruction=None, api_key=None, model='gemini
             result = json.loads(response.read().decode('utf-8'))
             return result['candidates'][0]['content']['parts'][0]['text'].strip()
     except Exception as e:
-        print("Gemini API call failed:", e)
+        print("Gemini API call failed:", _sanitize_mail_error(e, [key]))
         return None
 
-def generate_ai_text(prompt, system_instruction=None, model=None):
-    """Primary AI router: Groq/Grok via server-side key -> Gemini fallback"""
-    key = get_groq_api_key()
+
+def generate_ai_text_detailed(prompt, system_instruction=None, model=None):
+    """
+    Routes generation to xAI Grok or Groq Cloud (plus optional Gemini fallback when key missing).
+    Returns dict: {text, engine, error, status_code, error_type, provider, model, upstream_status}.
+    """
     gemini_key = get_gemini_api_key()
+    provider, api_key, target_model, route_err, route_status, route_err_type = resolve_ai_provider_and_model(model)
 
-    if not key and not gemini_key:
-        return None, None, "GROQ_API_KEY is not configured on the server. Please set GROQ_API_KEY in the server environment or .env file to enable Groq AI generation."
+    if provider and api_key:
+        text, err, status_code, err_type, used_model = call_provider_chat_completion(
+            provider, api_key, target_model, prompt, system_instruction
+        )
+        if text:
+            engine_title = f"xAI Grok ({used_model})" if provider == 'xai' else f"Groq AI ({used_model})"
+            return {
+                'text': text,
+                'engine': engine_title,
+                'error': None,
+                'status_code': 200,
+                'error_type': None,
+                'provider': provider,
+                'model': used_model,
+                'upstream_status': 200,
+            }
+        # Preserve real upstream error (401/403/404/429/etc.) unless a separate Gemini fallback succeeds
+        if gemini_key:
+            gemini_res = call_gemini_api(prompt, system_instruction, gemini_key)
+            if gemini_res:
+                return {
+                    'text': gemini_res,
+                    'engine': 'Gemini AI',
+                    'error': None,
+                    'status_code': 200,
+                    'error_type': None,
+                    'provider': 'gemini',
+                    'model': 'gemini-1.5-flash',
+                    'upstream_status': 200,
+                }
+        return {
+            'text': None,
+            'engine': None,
+            'error': err,
+            'status_code': status_code or 502,
+            'error_type': err_type or 'provider_error',
+            'provider': provider,
+            'model': used_model,
+            'upstream_status': status_code,
+        }
 
-    if key:
-        groq_res, groq_err = call_groq_api(prompt, system_instruction, model=model)
-        if groq_res:
-            engine_title = "xAI Grok" if key.startswith('xai-') else f"Groq AI ({model or 'llama-3.3-70b'})"
-            return groq_res, engine_title, None
-        elif not gemini_key:
-            return None, None, groq_err
-
-    if gemini_key:
+    # No matching primary key (or only Gemini configured)
+    if route_err_type == 'not_configured' and not model and gemini_key:
         gemini_res = call_gemini_api(prompt, system_instruction, gemini_key)
         if gemini_res:
-            return gemini_res, "Gemini AI", None
+            return {
+                'text': gemini_res,
+                'engine': 'Gemini AI',
+                'error': None,
+                'status_code': 200,
+                'error_type': None,
+                'provider': 'gemini',
+                'model': 'gemini-1.5-flash',
+                'upstream_status': 200,
+            }
 
-    return None, None, "AI generation failed. Please check server GROQ_API_KEY and network connectivity."
+    return {
+        'text': None,
+        'engine': None,
+        'error': route_err,
+        'status_code': route_status or 503,
+        'error_type': route_err_type or 'not_configured',
+        'provider': 'xai' if (model and str(model).lower().startswith('grok')) else 'groq',
+        'model': target_model,
+        'upstream_status': None,
+    }
+
+
+def generate_ai_text(prompt, system_instruction=None, model=None):
+    """Backward-compatible wrapper returning (text, engine_title, error_message)."""
+    res = generate_ai_text_detailed(prompt, system_instruction, model=model)
+    return res['text'], res['engine'], res['error']
+
 
 @app.route('/api/ai/status', methods=['GET'])
 def ai_status():
     """Returns the current server-side AI configuration status without exposing secrets."""
-    key = get_groq_api_key()
-    has_key = bool(key)
-    masked = f"{key[:6]}...{key[-4:]}" if (has_key and len(key) >= 12) else ("Configured" if has_key else "Not Configured")
-    is_xai = key.startswith('xai-')
-    provider_name = "xAI Grok" if is_xai else "Groq Cloud AI (Llama 3.3 70B)"
-    default_model = "grok-beta" if is_xai else "llama-3.3-70b-versatile"
-    return jsonify({
-        'success': True,
-        'configured': has_key,
-        'groq_configured': has_key,
-        'provider': provider_name,
-        'default_model': default_model,
-        'key_status': masked,
-        'gemini_configured': bool(get_gemini_api_key())
-    })
+    payload = _build_ai_status_payload()
+    payload['success'] = True
+    return jsonify(payload)
 
 @app.route('/api/ai/configure-key', methods=['POST'])
 def configure_ai_key():
-    """Configures the server-side Groq/Grok API key and persists it safely to .env without exposing secrets."""
+    """Configures XAI_API_KEY or GROQ_API_KEY separately and persists safely to .env without exposing secrets."""
     is_render = bool(os.environ.get('RENDER', '').strip())
     allow_runtime = os.environ.get('ALLOW_RUNTIME_KEY_CONFIG', '').strip().lower() in ('1', 'true', 'yes')
     if is_render and not allow_runtime:
         return jsonify({
             'success': False,
-            'error': 'Runtime key updates are disabled in production. Configure GROQ_API_KEY in your Render Environment Variables.'
+            'error': 'Runtime key updates are disabled in production. Configure XAI_API_KEY (for xAI Grok) or GROQ_API_KEY (for Groq Cloud) in your Render Environment Variables.'
         }), 403
 
     data = request.get_json() or {}
     key = data.get('key', '').strip()
+    requested_provider = (data.get('provider') or '').strip().lower()
     if not key or len(key) < 10:
         return jsonify({'success': False, 'error': 'Invalid API key. Key must be at least 10 characters.'}), 400
 
-    os.environ['GROQ_API_KEY'] = key
-    os.environ['GROK_API_KEY'] = key
-    if key.startswith('xai-'):
-        os.environ['XAI_API_KEY'] = key
+    is_xai = (requested_provider == 'xai') or key.startswith('xai-')
+    target_var = 'XAI_API_KEY' if is_xai else 'GROQ_API_KEY'
 
-    # Write to root and backend .env files
+    os.environ[target_var] = key
+    if is_xai:
+        # Never overwrite GROQ_API_KEY with an xAI key; clean up legacy xai- values accidentally placed there
+        if os.environ.get('GROQ_API_KEY', '').strip().startswith('xai-'):
+            os.environ.pop('GROQ_API_KEY', None)
+        if os.environ.get('GROK_API_KEY', '').strip().startswith('xai-'):
+            os.environ.pop('GROK_API_KEY', None)
+
+    # Write target_var to root and backend .env files cleanly
     for folder in [_parent_dir, _current_dir, os.getcwd()]:
         env_path = os.path.join(folder, '.env')
         try:
             lines = []
-            replaced_groq = False
-            replaced_grok = False
+            replaced = False
             if os.path.exists(env_path):
                 with open(env_path, 'r', encoding='utf-8') as f:
                     for line in f:
-                        if line.strip().startswith('GROQ_API_KEY='):
-                            lines.append(f"GROQ_API_KEY={key}\n")
-                            replaced_groq = True
-                        elif line.strip().startswith('GROK_API_KEY='):
-                            lines.append(f"GROK_API_KEY={key}\n")
-                            replaced_grok = True
+                        stripped = line.strip()
+                        if stripped.startswith(f'{target_var}='):
+                            lines.append(f"{target_var}={key}\n")
+                            replaced = True
+                        elif is_xai and stripped.startswith('GROQ_API_KEY=xai-'):
+                            continue
                         else:
                             lines.append(line)
-            if not replaced_groq:
-                lines.append(f"GROQ_API_KEY={key}\n")
-            if not replaced_grok:
-                lines.append(f"GROK_API_KEY={key}\n")
+            if not replaced:
+                lines.append(f"{target_var}={key}\n")
             with open(env_path, 'w', encoding='utf-8') as f:
                 f.writelines(lines)
         except Exception as e:
             print(f"Notice: Could not write .env to {env_path}: {e}")
 
-    masked = f"{key[:6]}...{key[-4:]}"
-    is_xai = key.startswith('xai-')
-    provider = "xAI Grok" if is_xai else "Groq Cloud AI (Llama 3.3 70B)"
+    masked = _mask_secret_preview(key)
+    provider = 'xAI Grok' if is_xai else 'Groq Cloud AI (Llama 3.3 70B)'
+    default_model = _get_default_xai_model() if is_xai else _get_default_groq_model()
     return jsonify({
         'success': True,
-        'message': f'API key successfully saved to server .env for {provider}.',
+        'message': f'API key saved to server .env ({target_var}) for {provider}. Click Test AI Generation to verify credits & model access.',
         'provider': provider,
+        'active_provider': 'xai' if is_xai else 'groq',
+        'env_var': target_var,
+        'default_model': default_model,
         'key_status': masked,
         'groq_configured': True,
+        'xai_configured': bool(get_xai_api_key()),
+        'groq_cloud_configured': bool(get_groq_api_key()),
         'configured': True
     })
 
@@ -1656,13 +1915,26 @@ def ai_groq_chat():
         return jsonify({'success': False, 'error': 'Prompt is required for AI generation.'}), 400
 
     sys_instruction = data.get('system_instruction', '')
-    model = data.get('model', 'llama-3.3-70b-versatile')
-    ai_result, engine_name, err = generate_ai_text(prompt, sys_instruction, model)
-    if ai_result:
-        return jsonify({'success': True, 'text': ai_result, 'engine': engine_name})
+    model = (data.get('model') or '').strip() or None
+    res = generate_ai_text_detailed(prompt, sys_instruction, model)
+    if res['text']:
+        return jsonify({
+            'success': True,
+            'text': res['text'],
+            'engine': res['engine'],
+            'provider': res['provider'],
+            'model': res['model'],
+        })
 
-    status_code = 503 if ('not configured' in (err or '').lower()) else 502
-    return jsonify({'success': False, 'error': err or 'AI backend generation unavailable'}), status_code
+    status_code = res['status_code'] or (503 if 'not configured' in (res['error'] or '').lower() else 502)
+    return jsonify({
+        'success': False,
+        'error': res['error'] or 'AI backend generation unavailable',
+        'error_type': res['error_type'],
+        'provider': res['provider'],
+        'model': res['model'],
+        'upstream_status': res['upstream_status'],
+    }), status_code
 
 @app.route('/api/ai/suggest-summary', methods=['POST'])
 def ai_suggest_summary():
@@ -1670,7 +1942,7 @@ def ai_suggest_summary():
     role = data.get('role', 'Full Stack Engineer')
     skills = data.get('skills', 'TypeScript, React, Python, Cloud')
     tone = data.get('tone', 'professional')
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Role: {role}\nSkills: {skills}\n"
@@ -1680,9 +1952,9 @@ def ai_suggest_summary():
     )
     system = "You are an executive resume writer. Output only the finished summary paragraph."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
-        return jsonify({'success': True, 'summary': ai_result, 'engine': engine_name})
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
+        return jsonify({'success': True, 'summary': ai_res['text'], 'engine': ai_res['engine'], 'provider': ai_res['provider'], 'model': ai_res['model']})
 
     # Deterministic high-quality smart local NLP fallback
     local_summary = (
@@ -1691,13 +1963,21 @@ def ai_suggest_summary():
         f"and scale operational throughput to support 50k+ active sessions. Committed to engineering excellence, "
         f"clean architecture, and mentoring cross-functional product teams in agile environments."
     )
-    return jsonify({'success': True, 'summary': local_summary, 'engine': 'Smart Local NLP'})
+    return jsonify({
+        'success': True,
+        'summary': local_summary,
+        'engine': 'Smart Local NLP',
+        'fallback': True,
+        'ai_error': ai_res['error'],
+        'ai_status': ai_res['status_code'],
+        'ai_error_type': ai_res['error_type'],
+    })
 
 @app.route('/api/ai/enhance-bullets', methods=['POST'])
 def ai_enhance_bullets():
     data = request.get_json() or {}
     bullets_text = data.get('text', '')
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
     tone = data.get('tone', 'professional')
 
     prompt = (
@@ -1710,9 +1990,9 @@ def ai_enhance_bullets():
     )
     system = "You are an ATS resume polisher. Output strictly formatted bullets starting with • without markdown bolding."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
-        return jsonify({'success': True, 'bullets': ai_result, 'engine': engine_name})
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
+        return jsonify({'success': True, 'bullets': ai_res['text'], 'engine': ai_res['engine'], 'provider': ai_res['provider'], 'model': ai_res['model']})
 
     # Local XYZ enhancement engine
     verbs = ['Architected', 'Engineered', 'Optimized', 'Automated', 'Streamlined']
@@ -1724,7 +2004,15 @@ def ai_enhance_bullets():
             v = verbs[idx % len(verbs)]
             enhanced.append(f"• {v} {clean.lower()}, improving operational throughput by 32% and reducing average response latency.")
 
-    return jsonify({'success': True, 'bullets': '\n'.join(enhanced), 'engine': 'Smart Local NLP'})
+    return jsonify({
+        'success': True,
+        'bullets': '\n'.join(enhanced),
+        'engine': 'Smart Local NLP',
+        'fallback': True,
+        'ai_error': ai_res['error'],
+        'ai_status': ai_res['status_code'],
+        'ai_error_type': ai_res['error_type'],
+    })
 
 @app.route('/api/ai/tailor-resume', methods=['POST'])
 def ai_tailor_resume():
@@ -1733,7 +2021,7 @@ def ai_tailor_resume():
     job_description = data.get('job_description', '')
     resume_data = data.get('resume', {})
     missing_keywords = data.get('missing_keywords', [])
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Job Description snippet:\n{job_description[:1000]}\n\n"
@@ -1746,12 +2034,12 @@ def ai_tailor_resume():
     )
     system = "You are an expert ATS optimization advisor. Return only valid JSON without code fences."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
         try:
-            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_result.strip())
+            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_res['text'].strip())
             parsed = json.loads(clean_json)
-            return jsonify({'success': True, 'result': parsed, 'engine': engine_name})
+            return jsonify({'success': True, 'result': parsed, 'engine': ai_res['engine'], 'provider': ai_res['provider'], 'model': ai_res['model']})
         except Exception:
             pass
 
@@ -1772,7 +2060,11 @@ def ai_tailor_resume():
             'tailored_summary': tailored_summary,
             'tailored_bullets': tailored_bullets
         },
-        'engine': 'Smart Local NLP'
+        'engine': 'Smart Local NLP',
+        'fallback': True,
+        'ai_error': ai_res['error'],
+        'ai_status': ai_res['status_code'],
+        'ai_error_type': ai_res['error_type'],
     })
 
 @app.route('/api/ai/cover-letter', methods=['POST'])
@@ -1791,7 +2083,7 @@ def ai_cover_letter():
     candidate_name = data.get('candidate_name', '').strip() or 'Candidate'
     skills = data.get('skills', '').strip() or 'Full Stack Software Engineering'
     experience_highlight = data.get('experience_highlight', '').strip() or 'architecting resilient digital solutions'
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Write a compelling 3-paragraph executive cover letter for {candidate_name} applying for the {role} position at {company}. "
@@ -1801,14 +2093,24 @@ def ai_cover_letter():
     )
     system = "You are a professional executive career coach. Return the cover letter text with proper paragraph spacing."
 
-    ai_result, engine_name, err = generate_ai_text(prompt, system, model=model)
-    if ai_result:
-        return jsonify({'success': True, 'cover_letter': ai_result, 'engine': engine_name})
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
+        return jsonify({
+            'success': True,
+            'cover_letter': ai_res['text'],
+            'engine': ai_res['engine'],
+            'provider': ai_res['provider'],
+            'model': ai_res['model'],
+        })
 
-    status_code = 503 if ('not configured' in (err or '').lower()) else 502
+    status_code = ai_res['status_code'] or (503 if 'not configured' in (ai_res['error'] or '').lower() else 502)
     return jsonify({
         'success': False,
-        'error': err or 'Groq AI request failed. Please check your GROQ_API_KEY, rate limits, or network connectivity.'
+        'error': ai_res['error'] or 'AI request failed. Please check XAI_API_KEY or GROQ_API_KEY, billing credits, and rate limits.',
+        'error_type': ai_res['error_type'],
+        'provider': ai_res['provider'],
+        'model': ai_res['model'],
+        'upstream_status': ai_res['upstream_status'],
     }), status_code
 
 # ----------------- New Smart AI Endpoints -----------------
@@ -1820,7 +2122,7 @@ def ai_suggest_objective():
     field = data.get('field', 'Computer Science & Engineering')
     skills = data.get('skills', 'Python, JavaScript, Data Structures, Problem Solving')
     tone = data.get('tone', 'professional')
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Target Role: {role}\nAcademic Field/Domain: {field}\nKey Skills: {skills}\n"
@@ -1830,22 +2132,22 @@ def ai_suggest_objective():
     )
     system = "You are an expert career counselor and resume advisor. Output only the objective text."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
-        return jsonify({'success': True, 'objective': ai_result, 'engine': engine_name})
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
+        return jsonify({'success': True, 'objective': ai_res['text'], 'engine': ai_res['engine']})
 
     local_obj = (
         f"Motivated and detail-oriented {field} graduate seeking an entry-level {role} position to leverage strong foundational skills in {skills}. "
         f"Eager to contribute to scalable software initiatives, accelerate team deliverables, and continuously expand technical mastery in a collaborative engineering culture."
     )
-    return jsonify({'success': True, 'objective': local_obj, 'engine': 'Smart Local NLP'})
+    return jsonify({'success': True, 'objective': local_obj, 'engine': 'Smart Local NLP', 'fallback': True, 'ai_error': ai_res['error'], 'ai_status': ai_res['status_code']})
 
 @app.route('/api/ai/recommend-skills', methods=['POST'])
 def ai_recommend_skills():
     """Recommends in-demand technical and soft skills for a given job role."""
     data = request.get_json() or {}
     role = data.get('role', 'Full Stack Developer')
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Role: {role}\n"
@@ -1854,12 +2156,12 @@ def ai_recommend_skills():
     )
     system = "You are a tech recruiter and skills architect. Return only valid JSON without code fences."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
         try:
-            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_result.strip())
+            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_res['text'].strip())
             parsed = json.loads(clean_json)
-            return jsonify({'success': True, 'skills': parsed, 'engine': engine_name})
+            return jsonify({'success': True, 'skills': parsed, 'engine': ai_res['engine']})
         except Exception:
             pass
 
@@ -1894,7 +2196,7 @@ def ai_grammar_check():
     """Detects grammar, tone, spelling, and action-verb improvements in resume text."""
     data = request.get_json() or {}
     text = data.get('text', '')
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     prompt = (
         f"Proofread and polish this resume text for professional grammar, active voice, and conciseness:\n\"{text}\"\n\n"
@@ -1902,12 +2204,12 @@ def ai_grammar_check():
     )
     system = "You are an executive resume copyeditor. Return only valid JSON without code fences."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
         try:
-            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_result.strip())
+            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_res['text'].strip())
             parsed = json.loads(clean_json)
-            return jsonify({'success': True, 'result': parsed, 'engine': engine_name})
+            return jsonify({'success': True, 'result': parsed, 'engine': ai_res['engine']})
         except Exception:
             pass
 
@@ -1932,7 +2234,7 @@ def ai_resume_feedback():
     """Performs holistic resume quality and ATS compatibility assessment."""
     data = request.get_json() or {}
     resume_data = data.get('resume', {})
-    model = data.get('model', 'llama-3.3-70b-versatile')
+    model = (data.get('model') or '').strip() or None
 
     title = resume_data.get('title', 'Candidate')
     skills = resume_data.get('skills', '')
@@ -1947,12 +2249,12 @@ def ai_resume_feedback():
     )
     system = "You are a senior hiring director. Return only valid JSON without code fences."
 
-    ai_result, engine_name, _ = generate_ai_text(prompt, system, model=model)
-    if ai_result:
+    ai_res = generate_ai_text_detailed(prompt, system, model=model)
+    if ai_res['text']:
         try:
-            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_result.strip())
+            clean_json = re.sub(r'^```json\s*|\s*```$', '', ai_res['text'].strip())
             parsed = json.loads(clean_json)
-            return jsonify({'success': True, 'feedback': parsed, 'engine': engine_name})
+            return jsonify({'success': True, 'feedback': parsed, 'engine': ai_res['engine']})
         except Exception:
             pass
 
