@@ -161,6 +161,127 @@ def test_configure_key_endpoint():
             assert f.read() == prev, f"{p} must never be modified by /api/ai/configure-key"
     print("✓ test_configure_key_endpoint PASSED (410 Gone, server .env untouched)")
 
+
+def test_groq_chat_byok_request_settings():
+    from unittest import mock
+
+    def _mock_response(status_code, payload):
+        resp = mock.MagicMock()
+        resp.status_code = status_code
+        resp.ok = 200 <= status_code < 300
+        resp.reason = 'Error'
+        resp.text = ''
+        resp.json.return_value = payload
+        return resp
+
+    def _run():
+        before_env = {}
+        for p in ['.env', 'backend/.env']:
+            if os.path.exists(p):
+                with open(p, 'r', encoding='utf-8') as f:
+                    before_env[p] = f.read()
+
+        # 1. xAI Grok BYOK works with zero server keys configured
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'choices': [{'message': {'content': 'BYOK xAI connected'}}]
+        })) as m_post:
+            res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': 'xai-userbyok-key-99998888'},
+                json={'prompt': 'Reply OK', 'provider': 'xai', 'model': 'grok-4.7'},
+            )
+            assert res.status_code == 200, res.get_json()
+            body = res.get_json()
+            assert body['success'] is True
+            assert body['provider'] == 'xai'
+            assert body['model'] == 'grok-4.7'
+            assert 'xai-userbyok-key-99998888' not in str(body)
+            assert m_post.call_args[0][0] == 'https://api.x.ai/v1/chat/completions'
+            assert m_post.call_args[1]['headers']['Authorization'] == 'Bearer xai-userbyok-key-99998888'
+
+        # 2. Groq Cloud BYOK overrides an existing server key
+        os.environ['XAI_API_KEY'] = 'xai-serverkey-should-not-be-used'
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'choices': [{'message': {'content': 'BYOK Groq connected'}}]
+        })) as m_post:
+            res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': 'gsk_userbyok_key_11112222'},
+                json={'prompt': 'Reply OK', 'provider': 'groq', 'model': 'llama-3.1-8b-instant'},
+            )
+            assert res.status_code == 200, res.get_json()
+            body = res.get_json()
+            assert body['provider'] == 'groq'
+            assert body['model'] == 'llama-3.1-8b-instant'
+            assert m_post.call_args[0][0] == 'https://api.groq.com/openai/v1/chat/completions'
+            assert m_post.call_args[1]['headers']['Authorization'] == 'Bearer gsk_userbyok_key_11112222'
+        os.environ.pop('XAI_API_KEY', None)
+
+        # 3. OpenAI-compatible BYOK provider uses custom base URL
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'choices': [{'message': {'content': 'BYOK OpenAI-compatible connected'}}]
+        })) as m_post:
+            res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': 'sk-or-byok-77776666'},
+                json={
+                    'prompt': 'Reply OK',
+                    'provider': 'openai_compatible',
+                    'api_base_url': 'https://openrouter.ai/api/v1',
+                    'model': 'openai/gpt-4o-mini',
+                },
+            )
+            assert res.status_code == 200, res.get_json()
+            body = res.get_json()
+            assert body['provider'] == 'openai_compatible'
+            assert m_post.call_args[0][0] == 'https://openrouter.ai/api/v1/chat/completions'
+            assert m_post.call_args[1]['headers']['Authorization'] == 'Bearer sk-or-byok-77776666'
+
+        # 4. Server Default remains available when optional server key exists
+        os.environ['GROQ_API_KEY'] = 'gsk_optional_server_fallback_key'
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'choices': [{'message': {'content': 'Server default OK'}}]
+        })) as m_post:
+            res = client.post(
+                '/api/groq-chat',
+                json={'prompt': 'Reply OK', 'provider': 'server_default'},
+            )
+            assert res.status_code == 200, res.get_json()
+            assert m_post.call_args[1]['headers']['Authorization'] == 'Bearer gsk_optional_server_fallback_key'
+        os.environ.pop('GROQ_API_KEY', None)
+
+        # 5. Actionable provider errors keep status, redact secret, and include CORS headers
+        for code, payload, expected_type in [
+            (401, {'error': {'message': 'Invalid key xai-err-secret-0000'}}, 'invalid_credentials'),
+            (402, {'error': 'Payment required'}, 'insufficient_credits'),
+            (403, {'error': 'Permission denied for project'}, 'forbidden'),
+            (404, {'error': 'Model not found'}, 'model_unavailable'),
+            (429, {'error': 'Rate limit exceeded'}, 'rate_limit'),
+        ]:
+            with mock.patch('requests.post', return_value=_mock_response(code, payload)):
+                err_res = client.post(
+                    '/api/groq-chat',
+                    headers={
+                        'Origin': 'https://modified-project-repo-bwwj.vercel.app',
+                        'X-AI-API-Key': 'xai-err-secret-0000',
+                    },
+                    json={'prompt': 'Reply OK', 'provider': 'xai', 'model': 'grok-4.7'},
+                )
+                assert err_res.status_code == code, (code, err_res.status_code)
+                err_body = err_res.get_json()
+                assert err_body['error_type'] == expected_type, err_body
+                assert 'xai-err-secret-0000' not in err_body.get('error', '')
+                assert err_res.headers.get('Access-Control-Allow-Origin') == 'https://modified-project-repo-bwwj.vercel.app'
+                assert 'x-ai-api-key' in err_res.headers.get('Access-Control-Allow-Headers', '').lower()
+
+        for p, prev in before_env.items():
+            with open(p, 'r', encoding='utf-8') as f:
+                assert f.read() == prev, f"{p} must never be modified by BYOK requests"
+
+    _without_server_ai_env(_run)
+    print("✓ test_groq_chat_byok_request_settings PASSED")
+
+
 if __name__ == '__main__':
     print("==================================================")
     print("STARTING BACKEND FLASK ROUTE INTEGRATION TESTS")
@@ -173,6 +294,7 @@ if __name__ == '__main__':
     test_cover_letter_missing_key()
     test_configured_key()
     test_configure_key_endpoint()
+    test_groq_chat_byok_request_settings()
     print("==================================================")
     print("ALL BACKEND FLASK ROUTE TESTS PASSED!")
     print("==================================================")
