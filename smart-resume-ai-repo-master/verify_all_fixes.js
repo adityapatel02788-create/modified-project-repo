@@ -144,7 +144,7 @@ test('Backend /api/ai/cover-letter validates inputs and handles missing key grac
   const appPy = fs.readFileSync('backend/app.py', 'utf8');
   assert(appPy.includes('@app.route(\'/api/ai/cover-letter\''), 'Must register /api/ai/cover-letter route');
   assert(appPy.includes('Target Company and Target Role are required'), 'Server must validate company and role');
-  assert(appPy.includes('GROQ_API_KEY is not configured on the server'), 'Server must return clear error when GROQ_API_KEY is missing');
+  assert(appPy.includes('No AI API key configured'), 'Server must return clear BYOK error when no API key is configured');
 });
 
 // ----------------------------------------------------

@@ -53,87 +53,99 @@ def test_ssl_verification():
     assert os.environ.get('SSL_CERT_FILE'), "SSL_CERT_FILE must be configured from certifi"
     print("✓ test_ssl_verification PASSED: Strict TLS verification confirmed active")
 
+def _without_server_ai_env(fn):
+    """Runs fn with server AI keys and load_dotenv_custom temporarily cleared."""
+    keys = ('GROQ_API_KEY', 'GROK_API_KEY', 'XAI_API_KEY')
+    saved_env = {k: os.environ.get(k) for k in keys}
+    orig_loader = server.load_dotenv_custom
+    for k in keys:
+        os.environ.pop(k, None)
+    server.load_dotenv_custom = lambda *args, **kwargs: None
+    try:
+        return fn()
+    finally:
+        server.load_dotenv_custom = orig_loader
+        for k, v in saved_env.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+
 def test_groq_missing_key():
-    # If GROQ_API_KEY is not set, it should return 503 with clear message
-    if 'GROQ_API_KEY' in os.environ:
-        del os.environ['GROQ_API_KEY']
-    if 'GROK_API_KEY' in os.environ:
-        del os.environ['GROK_API_KEY']
-    res = client.post('/api/groq-chat', json={'prompt': 'Hello world'})
-    print("POST /api/groq-chat status_code:", res.status_code)
-    data = res.get_json()
-    print("Groq-chat response:", data)
-    assert res.status_code == 503 or res.status_code == 400
-    assert 'GROQ_API_KEY' in data.get('error', '')
+    def _run():
+        res = client.post('/api/groq-chat', json={'prompt': 'Hello world'})
+        print("POST /api/groq-chat status_code:", res.status_code)
+        data = res.get_json()
+        print("Groq-chat response:", data)
+        assert res.status_code == 503 or res.status_code == 400
+        assert 'No AI API key configured' in data.get('error', '')
+    _without_server_ai_env(_run)
     print("✓ Missing key error message properly returned to client")
     print("✓ test_groq_missing_key PASSED")
 
+
 def test_cover_letter_missing_key():
-    res = client.post('/api/ai/cover-letter', json={
-        'company': 'Acme Inc',
-        'role': 'Software Engineer',
-        'job_description': 'Coding',
-        'resume_text': 'Developer skills'
-    })
-    print("POST /api/ai/cover-letter status_code:", res.status_code)
-    data = res.get_json()
-    if not data.get('success'):
+    def _run():
+        res = client.post('/api/ai/cover-letter', json={
+            'company': 'Acme Inc',
+            'role': 'Software Engineer',
+            'job_description': 'Coding',
+            'resume_text': 'Developer skills'
+        })
+        print("POST /api/ai/cover-letter status_code:", res.status_code)
+        data = res.get_json()
+        assert not data.get('success')
         assert res.status_code == 503 or res.status_code == 400
-        assert 'GROQ_API_KEY' in data.get('error', '')
-        print("✓ Cover letter missing key error message properly returned")
-    else:
-        print("✓ Cover letter generated successfully")
+        assert 'No AI API key configured' in data.get('error', '')
+    _without_server_ai_env(_run)
+    print("✓ Cover letter missing key error message properly returned")
     print("✓ test_cover_letter_missing_key PASSED")
 
+
 def test_configured_key():
-    # Set a dummy key in os.environ temporarily to test detection and masking
-    os.environ['GROQ_API_KEY'] = 'gsk_testdummykey1234567890abcdef'
-    res = client.get('/api/health')
-    assert res.status_code == 200
-    data = res.get_json()
-    assert data['ai']['groq_configured'] is True
-    assert 'gsk_te' in data['ai']['key_status']
-    assert 'cdef' in data['ai']['key_status']
-    # Ensure full secret is masked and never exposed
-    assert 'gsk_testdummykey1234567890abcdef' not in str(data)
+    def _run():
+        # Set a dummy key in os.environ temporarily to test detection and masking
+        os.environ['GROQ_API_KEY'] = 'gsk_testdummykey1234567890abcdef'
+        res = client.get('/api/health')
+        assert res.status_code == 200
+        data = res.get_json()
+        assert data['ai']['groq_configured'] is True
+        assert 'gsk_te' in data['ai']['key_status']
+        assert 'cdef' in data['ai']['key_status']
+        # Ensure full secret is masked and never exposed
+        assert 'gsk_testdummykey1234567890abcdef' not in str(data)
 
-    status_res = client.get('/api/ai/status')
-    assert status_res.status_code == 200
-    s_data = status_res.get_json()
-    assert s_data['groq_configured'] is True
-    assert s_data['configured'] is True
-    assert 'gsk_testdummykey1234567890abcdef' not in str(s_data)
-
-    del os.environ['GROQ_API_KEY']
+        status_res = client.get('/api/ai/status')
+        assert status_res.status_code == 200
+        s_data = status_res.get_json()
+        assert s_data['groq_configured'] is True
+        assert s_data['configured'] is True
+        assert 'gsk_testdummykey1234567890abcdef' not in str(s_data)
+    _without_server_ai_env(_run)
     print("✓ test_configured_key PASSED: Masking & detection verified without leaking secret")
 
+
 def test_configure_key_endpoint():
-    # Test invalid short key
-    res = client.post('/api/ai/configure-key', json={'key': 'short'})
-    assert res.status_code == 400
-
-    # Test valid key configure
-    res = client.post('/api/ai/configure-key', json={'key': 'gsk_mocksecretkey998877665544332211'})
-    assert res.status_code == 200
-    data = res.get_json()
-    assert data['success'] is True
-    assert data['groq_configured'] is True
-    assert 'gsk_mo' in data['key_status']
-    assert 'gsk_mocksecretkey998877665544332211' not in data['key_status']
-
-    # Clean up test key from environ and .env file
-    if 'GROQ_API_KEY' in os.environ:
-        del os.environ['GROQ_API_KEY']
-    if 'GROK_API_KEY' in os.environ:
-        del os.environ['GROK_API_KEY']
+    # Deprecated endpoint must return 410 and NEVER persist keys into .env or os.environ
+    before_env = {}
     for p in ['.env', 'backend/.env']:
         if os.path.exists(p):
             with open(p, 'r', encoding='utf-8') as f:
-                content = f.read()
-            content = content.replace('gsk_mocksecretkey998877665544332211', '')
-            with open(p, 'w', encoding='utf-8') as f:
-                f.write(content)
-    print("✓ test_configure_key_endpoint PASSED")
+                before_env[p] = f.read()
+
+    res = client.post('/api/ai/configure-key', json={'key': 'gsk_mocksecretkey998877665544332211'})
+    assert res.status_code == 410, f"Expected 410 Gone, got {res.status_code}"
+    data = res.get_json()
+    assert data['success'] is False
+    assert 'disabled' in data.get('error', '').lower()
+    assert 'gsk_mocksecretkey998877665544332211' not in str(data)
+    assert os.environ.get('GROQ_API_KEY') != 'gsk_mocksecretkey998877665544332211'
+
+    for p, prev in before_env.items():
+        with open(p, 'r', encoding='utf-8') as f:
+            assert f.read() == prev, f"{p} must never be modified by /api/ai/configure-key"
+    print("✓ test_configure_key_endpoint PASSED (410 Gone, server .env untouched)")
 
 if __name__ == '__main__':
     print("==================================================")

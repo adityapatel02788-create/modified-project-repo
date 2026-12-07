@@ -110,23 +110,23 @@ If your college lab or presentation system has Python installed:
 
 ---
 
-## 🔒 Groq AI Architecture & Security Model
+## 🔒 Per-User BYOK AI Architecture & Security Model
 
-- **Server-Side Key Isolation:** The Groq API key is strictly maintained within the server environment (`GROQ_API_KEY` in `.env` or system environment). It is **never** embedded in frontend bundles, emitted in HTTP responses, or stored in browser `localStorage`.
-- **Single Configurable Backend URL:** All frontend network requests use a central API URL resolver (`getApiBase()`), defaulting to `http://localhost:5000` (or relative `""` when served by Flask). It can be configured in the AI Settings Modal or via `localStorage.getItem('smart_resume_api_base')`.
+- **Per-User BYOK Storage & Isolation:** Each user can choose their own AI provider (**xAI Grok**, **Groq Cloud**, or any **OpenAI-compatible `/chat/completions` provider**), model ID, and API key inside **AI Settings**. Settings are saved only in that user's browser (`localStorage` key `smart_resume_ai_settings_u_<account>`), isolated per signed-in account, and are never written to Render environment variables or server `.env` files.
+- **Stateless HTTPS Forwarding:** When generating content, the frontend sends the current user's key in the HTTPS `X-AI-API-Key` header (alongside `provider`, `model`, and optional `api_base_url`) to the Flask proxy on Render, which dispatches the upstream API request without persisting, logging, or returning the key. Server-wide keys (`XAI_API_KEY`, `GROQ_API_KEY`) remain completely optional fallbacks for self-hosted deployments.
+- **Extensible Adapter Registry:** `backend/app.py` routes `xai`, `groq`, and `openai_compatible` through `AI_PROVIDER_ADAPTERS` / `AI_SCHEMA_HANDLERS`, making non-OpenAI provider schemas straightforward to add via a dedicated backend adapter.
+- **Single Configurable Backend URL:** All frontend network requests use a central API URL resolver (`getApiBase()`), pointing to your Render backend or `http://localhost:5000` locally (or `localStorage.getItem('smart_resume_api_base')`).
 - **Backend API Routes & Health Check:**
-  - `GET /api/health`: Comprehensive health check verifying backend connectivity, SQLite database status, CORS preflight, Groq AI key status, and SMTP mail configuration.
-  - `POST /api/auth/send-verification`: Dispatches secure 6-digit confirmation code via server-side SMTP. Differentiates backend server offline from SMTP unconfigured (HTTP 503 with actionable setup steps).
-  - `POST /api/auth/verify-code`: Validates 6-digit verification code against PBKDF2 salted hash in memory and activates account in SQLite.
-  - `POST /api/groq-chat`: General AI chat generation (summary, bullet points, tailoring, feedback) via Groq's high-speed LPU inference.
-  - `POST /api/ai/cover-letter`: Generates tailored cover letters given job description and resume content.
-  - `GET /api/ai/status`: Inspects whether `GROQ_API_KEY` is configured without revealing the secret key.
-- **Graceful Error Handling:**
-  - If the backend is not running, the UI displays clear, actionable setup steps: `"Could not connect to authentication server at http://localhost:5000. Please ensure the backend server is running ('python backend/app.py')"`
-  - If SMTP mail credentials are not configured, the backend returns HTTP 503 explaining that SMTP_USER / SMTP_PASSWORD are required in `.env`, distinct from server connectivity.
-  - If `GROQ_API_KEY` is missing on the server, the backend returns HTTP 503 with instructions: `"GROQ_API_KEY is not configured on the server. Please set GROQ_API_KEY in the server environment or .env file to enable Groq AI generation."`
-  - If rate limits (429) or invalid credentials (401) occur, the backend relays descriptive status codes and messages instead of failing silently.
-  - The UI displays informative toast and modal banners guiding the developer on exact next steps.
+  - `GET /api/health`: Verifies backend connectivity, database status, optional server fallback status, and supported BYOK adapters.
+  - `POST /api/auth/send-verification`: Dispatches 6-digit confirmation code via configured SMTP or HTTP email API.
+  - `POST /api/auth/verify-code`: Validates 6-digit verification code against PBKDF2 salted hash and activates the account.
+  - `POST /api/groq-chat`: Stateless AI generation endpoint honoring per-request BYOK headers or optional server fallback.
+  - `POST /api/ai/cover-letter`: Generates tailored cover letters using per-request BYOK settings or optional server fallback.
+  - `GET /api/ai/status`: Reports supported adapters (`xai`, `groq`, `openai_compatible`) and masked optional host fallback status.
+  - `POST /api/ai/configure-key`: Disabled (`410 Gone`) so client users can never mutate server `.env` credentials.
+- **Actionable Error Handling:**
+  - Preserves upstream HTTP statuses and clear diagnostics for invalid keys (`401`), insufficient billing credits (`402` / credit-related `403`), forbidden access (`403`), unavailable/obsolete models (`400`/`404`), and rate limits (`429`).
+  - Missing keys return HTTP `503` prompting the user to add their own provider key in **AI Settings**.
 
 ---
 

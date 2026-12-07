@@ -144,32 +144,144 @@ const API_BASE = getApiBase();
 const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
 const XAI_DEFAULT_MODEL = 'grok-4.7';
 const OBSOLETE_XAI_MODELS = ['grok-beta', 'grok-2', 'grok-2-latest', 'grok-2-1212', 'grok-vision-beta'];
+const AI_PROVIDER_INFO = {
+  xai: { label: 'xAI Grok', defaultModel: XAI_DEFAULT_MODEL, endpointHint: 'https://api.x.ai/v1/chat/completions', keyUrl: 'https://console.x.ai/' },
+  groq: { label: 'Groq Cloud', defaultModel: GROQ_DEFAULT_MODEL, endpointHint: 'https://api.groq.com/openai/v1/chat/completions', keyUrl: 'https://console.groq.com/keys' },
+  openai_compatible: { label: 'OpenAI-Compatible API', defaultModel: '', endpointHint: 'Custom Base URL + /chat/completions', keyUrl: 'your provider console' },
+  server_default: { label: 'Server Default (Optional)', defaultModel: GROQ_DEFAULT_MODEL, endpointHint: 'Render server optional key', keyUrl: '' },
+};
 
-function getSelectedAiModel(serverHealth = null) {
-  let saved = '';
+function getCurrentUserScope() {
   try {
-    saved = (localStorage.getItem('groq_selected_model') || localStorage.getItem('smart_resume_groq_model') || '').trim();
-    if (OBSOLETE_XAI_MODELS.includes(saved.toLowerCase())) {
-      saved = XAI_DEFAULT_MODEL;
-      localStorage.setItem('groq_selected_model', saved);
-      localStorage.setItem('smart_resume_groq_model', saved);
+    const raw = localStorage.getItem('smart_resume_auth_user');
+    if (raw) {
+      const u = JSON.parse(raw);
+      if (u && (u.email || u.id)) {
+        return encodeURIComponent(String(u.email || u.id).trim().toLowerCase());
+      }
     }
   } catch (_) {}
+  return 'guest';
+}
 
-  if (serverHealth && serverHealth.activeProvider === 'xai' && (!saved || !saved.toLowerCase().startsWith('grok'))) {
-    return serverHealth.defaultModel || XAI_DEFAULT_MODEL;
+function getUserAiSettingsStorageKey(scope = null) {
+  return `smart_resume_ai_settings_u_${scope || getCurrentUserScope()}`;
+}
+
+function maskApiKeyPreview(key) {
+  const clean = (key || '').trim();
+  if (!clean) return 'Not Set';
+  if (clean.length >= 10) return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
+  return 'Saved in Browser';
+}
+
+function getUserAiSettings(serverHealth = null) {
+  try {
+    localStorage.removeItem('groq_api_key');
+    localStorage.removeItem('smart_resume_groq_key');
+  } catch (_) {}
+
+  let stored = null;
+  try {
+    const raw = localStorage.getItem(getUserAiSettingsStorageKey());
+    if (raw) stored = JSON.parse(raw);
+  } catch (_) {}
+
+  if (stored && typeof stored === 'object') {
+    let prov = (stored.provider || 'xai').trim().toLowerCase();
+    if (!AI_PROVIDER_INFO[prov]) prov = 'xai';
+    let mdl = (stored.model || '').trim();
+    if (OBSOLETE_XAI_MODELS.includes(mdl.toLowerCase())) {
+      mdl = XAI_DEFAULT_MODEL;
+      stored.model = mdl;
+      try { localStorage.setItem(getUserAiSettingsStorageKey(), JSON.stringify(stored)); } catch (_) {}
+    }
+    if (!mdl && prov !== 'openai_compatible') {
+      mdl = prov === 'xai'
+        ? XAI_DEFAULT_MODEL
+        : prov === 'server_default'
+          ? ((serverHealth && serverHealth.defaultModel) || GROQ_DEFAULT_MODEL)
+          : GROQ_DEFAULT_MODEL;
+    }
+    const key = (stored.apiKey || '').trim();
+    const baseUrl = (stored.customBaseUrl || '').trim();
+    return {
+      provider: prov,
+      apiKey: key,
+      model: mdl,
+      customBaseUrl: baseUrl,
+      hasUserKey: Boolean(key && prov !== 'server_default'),
+      hasCustomConfig: true,
+    };
   }
-  if (serverHealth && serverHealth.activeProvider === 'groq' && (!saved || saved.toLowerCase().startsWith('grok'))) {
-    return serverHealth.defaultModel || GROQ_DEFAULT_MODEL;
+
+  // No per-user BYOK config saved yet for this account
+  const serverHasOptionalKey = Boolean(serverHealth && serverHealth.groqConfigured);
+  const defaultProv = serverHasOptionalKey ? 'server_default' : 'xai';
+  const defaultMdl = serverHasOptionalKey ? (serverHealth.defaultModel || GROQ_DEFAULT_MODEL) : XAI_DEFAULT_MODEL;
+  return {
+    provider: defaultProv,
+    apiKey: '',
+    model: defaultMdl,
+    customBaseUrl: '',
+    hasUserKey: false,
+    hasCustomConfig: false,
+  };
+}
+
+function saveUserAiSettings(settings) {
+  const clean = {
+    provider: settings.provider || 'xai',
+    apiKey: (settings.apiKey || '').trim(),
+    model: (settings.model || '').trim(),
+    customBaseUrl: (settings.customBaseUrl || '').trim(),
+  };
+  try {
+    localStorage.setItem(getUserAiSettingsStorageKey(), JSON.stringify(clean));
+    if (clean.model) {
+      localStorage.setItem('groq_selected_model', clean.model);
+      localStorage.setItem('smart_resume_groq_model', clean.model);
+    }
+  } catch (_) {}
+  return clean;
+}
+
+function clearUserAiSettings() {
+  try {
+    localStorage.removeItem(getUserAiSettingsStorageKey());
+    localStorage.removeItem('groq_selected_model');
+    localStorage.removeItem('smart_resume_groq_model');
+  } catch (_) {}
+}
+
+function getSelectedAiModel(serverHealth = null) {
+  return getUserAiSettings(serverHealth).model || GROQ_DEFAULT_MODEL;
+}
+
+function buildAiRequestInit(payloadBody = {}, overrideSettings = null) {
+  const cfg = overrideSettings || getUserAiSettings();
+  const headers = { 'Content-Type': 'application/json' };
+  const bodyObj = { ...payloadBody };
+  if (cfg.provider && cfg.provider !== 'server_default') {
+    bodyObj.provider = cfg.provider;
+    if (cfg.model) bodyObj.model = cfg.model;
+    if (cfg.provider === 'openai_compatible' && cfg.customBaseUrl) {
+      bodyObj.api_base_url = cfg.customBaseUrl;
+    }
+    if (cfg.apiKey) {
+      headers['X-AI-API-Key'] = cfg.apiKey;
+    }
+  } else if (cfg.provider === 'server_default') {
+    bodyObj.provider = 'server_default';
   }
-  if (saved) return saved;
-  return (serverHealth && serverHealth.defaultModel) || GROQ_DEFAULT_MODEL;
+  return { headers, body: JSON.stringify(bodyObj) };
 }
 
 function formatActionableAiError(status, data, fallbackMsg) {
   const errType = data?.error_type || '';
   const rawErr = data?.error || fallbackMsg || 'AI generation failed.';
   if (status === 401 || errType === 'invalid_credentials') return `Invalid API Key (401): ${rawErr}`;
+  if (status === 402 || errType === 'insufficient_credits') return `Insufficient Credits / Billing (HTTP ${status || 402}): ${rawErr}`;
   if (status === 403 || errType === 'forbidden') return `Forbidden Access (403): ${rawErr}`;
   if (status === 404 || errType === 'model_unavailable') return `Model Unavailable (${status || 404}): ${rawErr}`;
   if (status === 429 || errType === 'rate_limit') return `Rate Limit Exceeded (429): ${rawErr}`;
@@ -344,7 +456,7 @@ async function checkBackendHealth(customUrl = null) {
   }
 }
 
-// Global Toast System
+// Global Toast System (deduplicates identical active alerts)
 function toast(message, type = 'info') {
   let stack = document.getElementById('toast-stack');
   if (!stack) {
@@ -352,8 +464,13 @@ function toast(message, type = 'info') {
     stack.id = 'toast-stack';
     document.body.appendChild(stack);
   }
+  const dedupeKey = `${type}:${String(message)}`;
+  const existing = Array.from(stack.children).some((node) => node.dataset && node.dataset.toastKey === dedupeKey);
+  if (existing) return;
+
   const el = document.createElement('div');
   el.className = `toast toast-${type}`;
+  el.dataset.toastKey = dedupeKey;
   const icon = type === 'success' ? '✓' : type === 'error' ? '✕' : '✦';
   const cleanMsg = String(message).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   el.innerHTML = `<span class="toast-icon">${icon}</span> <span class="toast-msg">${cleanMsg}</span>`;
@@ -369,23 +486,24 @@ function toast(message, type = 'info') {
   }, 3200);
 }
 
-// Global AI Connector (xAI Grok / Groq Cloud) routing via secure backend proxy
+// Global AI Connector (BYOK over HTTPS via Render proxy)
 async function callGroqAI(prompt, systemInstruction = '', customModel = null) {
-  const model = customModel || getSelectedAiModel();
+  const userCfg = getUserAiSettings();
+  const model = customModel || userCfg.model || undefined;
   const apiBase = getApiBase();
+  const reqInit = buildAiRequestInit(
+    { prompt: prompt, system_instruction: systemInstruction, ...(model ? { model } : {}) },
+    userCfg
+  );
 
-  // Route through backend proxy (API keys stay exclusively server-side)
+  // Route through Render backend (per-user key sent strictly in HTTPS header for this request)
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 60000);
     const proxyRes = await fetch(`${apiBase}/api/groq-chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        prompt: prompt,
-        system_instruction: systemInstruction,
-        model: model
-      }),
+      headers: reqInit.headers,
+      body: reqInit.body,
       signal: controller.signal
     });
     clearTimeout(timeoutId);
@@ -396,11 +514,11 @@ async function callGroqAI(prompt, systemInstruction = '', customModel = null) {
       return {
         success: true,
         text: data.text.trim(),
-        engine: data.engine || `AI (${data.model || model})`
+        engine: data.engine || `AI (${data.model || model || 'Auto'})`
       };
     }
 
-    const msg = formatActionableAiError(proxyRes.status, data, `AI request failed (HTTP ${proxyRes.status}).`);
+    const msg = formatActionableAiError(proxyRes.status, data, `AI request failed (HTTP ${proxyRes.status}). Check your provider, key, and model in AI Settings.`);
     toast(msg, 'error');
     return {
       success: false,
@@ -3952,17 +4070,17 @@ function CoverLetterView({ resume, onNavigate, onExportPDF }) {
 
     try {
       const apiBase = getApiBase();
+      const reqInit = buildAiRequestInit({
+        company: company.trim(),
+        role: role.trim(),
+        candidate_name: resume.name || 'Candidate',
+        skills: resume.skills || 'Full Stack Software Engineering',
+        experience_highlight: expHighlight
+      });
       const response = await fetch(`${apiBase}/api/ai/cover-letter`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          company: company.trim(),
-          role: role.trim(),
-          candidate_name: resume.name || 'Candidate',
-          skills: resume.skills || 'Full Stack Software Engineering',
-          experience_highlight: expHighlight,
-          model: getSelectedAiModel()
-        })
+        headers: reqInit.headers,
+        body: reqInit.body
       });
 
       const data = await response.json().catch(() => null);
@@ -3972,7 +4090,7 @@ function CoverLetterView({ resume, onNavigate, onExportPDF }) {
         setContent(data.cover_letter);
         toast(`Cover letter generated with ${data.engine || 'AI'}!`, 'success');
       } else {
-        const errorMsg = formatActionableAiError(response.status, data, 'AI generation failed. Check server XAI_API_KEY / GROQ_API_KEY configuration.');
+        const errorMsg = formatActionableAiError(response.status, data, 'AI generation failed. Check your provider, key, and model in AI Settings.');
         toast(errorMsg, 'error');
       }
     } catch (err) {
@@ -4023,7 +4141,7 @@ function CoverLetterView({ resume, onNavigate, onExportPDF }) {
             disabled={isGenerating}
             onClick={handleGenerateCoverLetter}
           >
-            {isGenerating ? "⏳ Generating Cover Letter..." : "✦ Generate Letter with Groq AI"}
+            {isGenerating ? "⏳ Generating Cover Letter..." : "✦ Generate Cover Letter with AI"}
           </button>
 
           <div className="form-group">
@@ -4064,7 +4182,12 @@ function CoverLetterView({ resume, onNavigate, onExportPDF }) {
 // SETTINGS & AI REVIEW MODALS
 // =========================================================
 function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHealth, onUpdateAiVerification }) {
-  const [model, setModel] = useState(() => getSelectedAiModel(initialHealth));
+  const initialUserCfg = getUserAiSettings(initialHealth);
+  const [provider, setProvider] = useState(() => initialUserCfg.provider || 'xai');
+  const [model, setModel] = useState(() => initialUserCfg.model || XAI_DEFAULT_MODEL);
+  const [userApiKey, setUserApiKey] = useState(() => initialUserCfg.apiKey || '');
+  const [customBaseUrl, setCustomBaseUrl] = useState(() => initialUserCfg.customBaseUrl || '');
+  const [showUserKey, setShowUserKey] = useState(false);
   const [apiUrl, setApiUrl] = useState(() => {
     try {
       const saved = localStorage.getItem('smart_resume_api_base');
@@ -4079,8 +4202,6 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   ));
   const [testResult, setTestResult] = useState(null);
   const [isChecking, setIsChecking] = useState(false);
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [isSavingKey, setIsSavingKey] = useState(false);
 
   const performHealthCheck = async (urlToCheck = null) => {
     setIsChecking(true);
@@ -4106,48 +4227,59 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
       error: result.error
     };
     setHealthStatus(updatedHealth);
-    if (result.reachable && result.activeProvider && result.activeProvider !== 'none') {
-      setModel((prev) => getSelectedAiModel({ ...updatedHealth, defaultModel: updatedHealth.defaultModel }) || prev);
-    }
     setIsChecking(false);
     if (refreshBackendHealth) refreshBackendHealth();
   };
 
-  // Security cleanup: Purge any legacy client-side API keys from browser storage
   useEffect(() => {
-    try {
-      localStorage.removeItem('groq_api_key');
-      localStorage.removeItem('smart_resume_groq_key');
-    } catch (_) {}
-
     performHealthCheck();
   }, []);
 
-  const handleSaveApiKey = async () => {
-    if (!apiKeyInput.trim()) {
-      toast('Please enter a valid API key', 'error');
+  const handleProviderChange = (nextProv) => {
+    setProvider(nextProv);
+    setTestResult(null);
+    if (nextProv === 'xai') {
+      if (!model || !model.toLowerCase().startsWith('grok') || OBSOLETE_XAI_MODELS.includes(model.toLowerCase())) {
+        setModel(XAI_DEFAULT_MODEL);
+      }
+    } else if (nextProv === 'groq') {
+      if (!model || model.toLowerCase().startsWith('grok')) {
+        setModel(GROQ_DEFAULT_MODEL);
+      }
+    } else if (nextProv === 'server_default') {
+      setModel(healthStatus.defaultModel || GROQ_DEFAULT_MODEL);
+    }
+  };
+
+  const handleSaveMyAiSettings = () => {
+    const cleanKey = userApiKey.trim();
+    if (provider === 'openai_compatible' && !customBaseUrl.trim()) {
+      toast('Enter the API Base URL for your OpenAI-compatible provider.', 'error');
       return;
     }
-    setIsSavingKey(true);
-    const currentBase = apiUrl || getApiBase();
-    try {
-      const res = await fetch(`${currentBase}/api/ai/configure-key`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: apiKeyInput.trim() })
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data && data.success) {
-        toast(data.message || 'API key saved to server successfully!', 'success');
-        setApiKeyInput('');
-        performHealthCheck(currentBase);
-      } else {
-        toast(data?.error || 'Failed to save API key to server.', 'error');
-      }
-    } catch (err) {
-      toast(`Could not connect to ${currentBase} to save key.`, 'error');
+    if (provider === 'openai_compatible' && !model.trim()) {
+      toast('Enter a Model ID for your OpenAI-compatible provider.', 'error');
+      return;
     }
-    setIsSavingKey(false);
+    saveUserAiSettings({
+      provider,
+      apiKey: provider === 'server_default' ? '' : cleanKey,
+      model: model.trim(),
+      customBaseUrl: customBaseUrl.trim(),
+    });
+    if (onUpdateAiVerification) onUpdateAiVerification('untested', null);
+    setTestResult(null);
+    toast('Saved your AI settings in this browser profile (not written to the Render server). Click Test AI Generation to verify.', 'success');
+    if (refreshBackendHealth) refreshBackendHealth();
+  };
+
+  const handleClearMyKey = () => {
+    setUserApiKey('');
+    clearUserAiSettings();
+    setTestResult(null);
+    if (onUpdateAiVerification) onUpdateAiVerification('untested', null);
+    toast('Cleared your stored AI key and settings from this browser.', 'info');
+    if (refreshBackendHealth) refreshBackendHealth();
   };
 
   const handleSaveUrl = () => {
@@ -4166,25 +4298,33 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
 
   const handleSave = () => {
     setApiBase(apiUrl);
-    localStorage.setItem('groq_selected_model', model);
-    localStorage.setItem('smart_resume_groq_model', model);
-    toast('Settings saved successfully!', 'success');
+    saveUserAiSettings({
+      provider,
+      apiKey: provider === 'server_default' ? '' : userApiKey.trim(),
+      model: model.trim(),
+      customBaseUrl: customBaseUrl.trim(),
+    });
+    toast('Saved your user AI preferences in your browser.', 'success');
     if (refreshBackendHealth) refreshBackendHealth();
     onClose();
   };
 
   const handleTestConnection = async () => {
-    setTestResult({ testing: true, msg: `Sending live test generation request (${model})...` });
+    const activeSettings = {
+      provider,
+      apiKey: provider === 'server_default' ? '' : userApiKey.trim(),
+      model: model.trim(),
+      customBaseUrl: customBaseUrl.trim(),
+    };
+    setTestResult({ testing: true, msg: `Sending live test request (${AI_PROVIDER_INFO[provider]?.label || provider}${model ? ' • ' + model : ''})...` });
 
     const currentBase = apiUrl || getApiBase();
+    const reqInit = buildAiRequestInit({ prompt: 'Reply with "AI connected" in 2 words.' }, activeSettings);
     try {
       const res = await fetch(`${currentBase}/api/groq-chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'Reply with "AI connected" in 2 words.',
-          model: model
-        })
+        headers: reqInit.headers,
+        body: reqInit.body
       });
 
       const data = await res.json().catch(() => null);
@@ -4198,7 +4338,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
         });
         if (onUpdateAiVerification) onUpdateAiVerification('verified', null);
       } else {
-        const errorMsg = formatActionableAiError(res.status, data, 'AI API key is not configured on the server.');
+        const errorMsg = formatActionableAiError(res.status, data, 'AI generation failed. Check your selected provider, API key, billing credits, and model ID.');
         setTestResult({
           success: false,
           status: res.status,
@@ -4208,7 +4348,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
         if (onUpdateAiVerification) onUpdateAiVerification('failed', errorMsg);
       }
     } catch (err) {
-      const netMsg = `Could not reach server at ${currentBase}.`;
+      const netMsg = `Could not reach backend proxy at ${currentBase}.`;
       setTestResult({
         success: false,
         msg: `⚠️ ${netMsg}`
@@ -4220,74 +4360,80 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   const isHealthy = healthStatus.status === 'healthy';
   const isUnhealthy = healthStatus.status === 'unhealthy';
   const isUnreachable = !healthStatus.loading && (healthStatus.status === 'unreachable' || (!healthStatus.reachable && !isUnhealthy));
-  const isKeyMissing = isHealthy && !healthStatus.groqConfigured;
-  const isKeyConfigured = isHealthy && healthStatus.groqConfigured;
+  const hasActiveUserKey = provider !== 'server_default' && Boolean(userApiKey.trim());
+  const hasServerFallback = Boolean(healthStatus.groqConfigured);
+  const hasAnyKey = isHealthy && (hasActiveUserKey || (provider === 'server_default' && hasServerFallback));
+  const isKeyMissing = isHealthy && !hasAnyKey;
   const genVerified = testResult?.success === true || initialHealth?.generationStatus === 'verified';
   const genFailed = testResult?.success === false || initialHealth?.generationStatus === 'failed';
-  const isReady = isKeyConfigured && genVerified;
+  const isReady = hasAnyKey && genVerified;
 
   const badgeLabel = (isChecking || healthStatus.loading)
     ? 'Checking...'
     : isReady
       ? '🟢 AI Verified'
-      : (isKeyConfigured && genFailed)
+      : (hasAnyKey && genFailed)
         ? `⚠️ AI Error (${testResult?.status || 'Failed'})`
-        : isKeyConfigured
-          ? '🟡 Key Configured (Untested)'
-          : isKeyMissing
-            ? '⚠️ Online (Key Missing)'
-            : isUnhealthy
-              ? '⚠️ Backend Unhealthy'
-              : '🔴 Server Unreachable';
+        : hasActiveUserKey
+          ? '🟡 Your Key Saved (Untested)'
+          : (hasAnyKey && hasServerFallback)
+            ? '🟡 Server Key (Untested)'
+            : isKeyMissing
+              ? '⚠️ Key Needed (BYOK)'
+              : isUnhealthy
+                ? '⚠️ Backend Unhealthy'
+                : '🔴 Server Unreachable';
 
   const badgeBg = isReady
     ? 'rgba(16, 185, 129, 0.15)'
-    : (isKeyConfigured || isKeyMissing || isUnhealthy)
+    : (hasAnyKey || isKeyMissing || isUnhealthy)
       ? 'rgba(245, 158, 11, 0.15)'
       : 'rgba(244, 63, 94, 0.15)';
 
   const badgeColor = isReady
     ? '#10b981'
-    : (isKeyConfigured || isKeyMissing || isUnhealthy)
+    : (hasAnyKey || isKeyMissing || isUnhealthy)
       ? '#f59e0b'
       : '#f43f5e';
 
   let descriptionText = '';
   if (isReady) {
-    descriptionText = `Backend running on port ${healthStatus.port} (${healthStatus.latencyMs}ms). ${healthStatus.provider} live generation verified (${healthStatus.keyStatus}). Database: ${healthStatus.database}.`;
-  } else if (isKeyConfigured && genFailed) {
-    descriptionText = `Backend online on port ${healthStatus.port}, key configured (${healthStatus.keyStatus}), but live generation failed: ${testResult?.msg || initialHealth?.generationError || 'Check billing, permissions, or model.'}`;
-  } else if (isKeyConfigured) {
-    descriptionText = `Backend online on port ${healthStatus.port} (${healthStatus.latencyMs}ms). Key configured (${healthStatus.keyStatus}) for ${healthStatus.provider}. Note: "Key Configured" does not confirm generation works — click "Test AI Generation" below to verify credits & model access.`;
+    descriptionText = `Backend online (${healthStatus.latencyMs}ms). Live generation succeeded for ${AI_PROVIDER_INFO[provider]?.label || provider}${model ? ' (' + model + ')' : ''}. Database: ${healthStatus.database}.`;
+  } else if (hasAnyKey && genFailed) {
+    descriptionText = `Backend online, but live generation failed: ${testResult?.msg || initialHealth?.generationError || 'Check your API key, billing credits, or model ID.'}`;
+  } else if (hasActiveUserKey) {
+    descriptionText = `Your ${AI_PROVIDER_INFO[provider]?.label || provider} key (${maskApiKeyPreview(userApiKey)}) is saved locally in your browser profile for this account. Saving a key does not confirm generation works — click "Test AI Generation" below.`;
+  } else if (hasAnyKey && hasServerFallback) {
+    descriptionText = `Backend online (${healthStatus.latencyMs}ms) with an optional host key (${healthStatus.keyStatus}). You can configure your own BYOK key below at any time, and click "Test AI Generation" to verify live access.`;
   } else if (isKeyMissing) {
-    descriptionText = `Backend is reachable on port ${healthStatus.port} (${healthStatus.latencyMs}ms), but no XAI_API_KEY or GROQ_API_KEY is configured in server environment.`;
+    descriptionText = `Backend is online (${healthStatus.latencyMs}ms). Enter your own API key below for xAI Grok, Groq Cloud, or an OpenAI-compatible provider (saved only in your browser).`;
   } else if (isUnhealthy) {
-    descriptionText = `Backend Unhealthy: Server was reached at ${healthStatus.baseUrl || apiUrl}, but reported issues: ${healthStatus.error || 'Server error'}. Check backend console logs.`;
+    descriptionText = `Backend Unhealthy: Server was reached at ${healthStatus.baseUrl || apiUrl}, but reported issues: ${healthStatus.error || 'Server error'}.`;
   } else {
-    descriptionText = `Server Unreachable: Cannot connect to ${healthStatus.baseUrl || apiUrl}. The backend server is not running or the address is incorrect.`;
+    descriptionText = `Server Unreachable: Cannot connect to ${healthStatus.baseUrl || apiUrl}. Check your Backend API Base URL or wait for Render cold start.`;
   }
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-card" style={{ maxWidth: '580px' }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" style={{ maxWidth: '600px' }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h3 className="modal-title">✦ AI & Backend Configuration</h3>
+          <h3 className="modal-title">✦ My AI Provider Settings (BYOK)</h3>
           <button className="btn-icon" onClick={onClose}>✕</button>
         </div>
         <div className="modal-body">
           <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-            Supports <strong>xAI Grok</strong> (<code>XAI_API_KEY</code>) and <strong>Groq Cloud</strong> (<code>GROQ_API_KEY</code>) as separate server-side providers.
+            Configure your own AI provider, model, and API key. Your settings are saved <strong>strictly in your browser for your account</strong> and sent over HTTPS only for your own requests—never saved to Render or shared with other users.
           </p>
 
           <div style={{
             padding: '0.9rem 1rem',
             background: 'rgba(255, 255, 255, 0.03)',
-            border: `1px solid ${isReady ? 'rgba(16, 185, 129, 0.3)' : (isKeyMissing || isUnhealthy) ? 'rgba(245, 158, 11, 0.3)' : 'rgba(244, 63, 94, 0.3)'}`,
+            border: `1px solid ${isReady ? 'rgba(16, 185, 129, 0.3)' : (isKeyMissing || hasAnyKey || isUnhealthy) ? 'rgba(245, 158, 11, 0.3)' : 'rgba(244, 63, 94, 0.3)'}`,
             borderRadius: '8px',
             marginBottom: '1.25rem'
           }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.4rem' }}>
-              <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>Backend Health Status</span>
+              <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)' }}>Connection & Verification Status</span>
               <span style={{
                 fontSize: '0.75rem',
                 fontWeight: 600,
@@ -4309,7 +4455,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                 disabled={isChecking}
                 onClick={() => performHealthCheck()}
               >
-                {isChecking ? "Checking Health..." : "🔄 Test Health Check"}
+                {isChecking ? "Checking Backend..." : "🔄 Check Backend Connection"}
               </button>
             </div>
           </div>
@@ -4324,14 +4470,11 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
               fontSize: '0.78rem'
             }}>
               <div style={{ fontWeight: 600, color: '#f43f5e', marginBottom: '0.4rem' }}>
-                🔴 Server Unreachable — Startup Instructions
+                🔴 Backend Unreachable
               </div>
-              <ol style={{ margin: '0 0 0.4rem 1.2rem', padding: 0, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                <li>Open your terminal in the project directory: <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 4px', borderRadius: '3px' }}>cd smart-resume-ai</code></li>
-                <li>Start the Python Flask server: <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 4px', borderRadius: '3px' }}>python backend/app.py</code></li>
-                <li>Verify the server output: <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 4px', borderRadius: '3px' }}>Starting Smart Resume AI Server on http://localhost:5000</code></li>
-                <li>Click "Test Health Check" above once running.</li>
-              </ol>
+              <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                Could not reach <code>{healthStatus.baseUrl || apiUrl}</code>. If running locally, start Flask (<code>python backend/app.py</code>); on Render free tier, allow ~50s for cold startup and retry.
+              </p>
             </div>
           )}
 
@@ -4345,115 +4488,150 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
               fontSize: '0.78rem'
             }}>
               <div style={{ fontWeight: 600, color: '#f59e0b', marginBottom: '0.4rem' }}>
-                ⚠️ Backend Diagnostics & Action Required
+                ⚠️ Backend Diagnostics
               </div>
-              <p style={{ margin: '0 0 0.4rem 0', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                {healthStatus.error || "The server responded with an error status. Check backend terminal logs for tracebacks."}
+              <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                {healthStatus.error || "The server responded with an error status."}
               </p>
             </div>
           )}
 
-          {isKeyMissing && (
-            <div style={{
-              padding: '0.85rem 1rem',
-              background: 'rgba(245, 158, 11, 0.05)',
-              border: '1px solid rgba(245, 158, 11, 0.25)',
-              borderRadius: '6px',
-              marginBottom: '1.25rem',
-              fontSize: '0.78rem'
-            }}>
-              <div style={{ fontWeight: 600, color: 'var(--accent-amber)', marginBottom: '0.4rem' }}>
-                🔑 Groq AI API Key Setup Required
-              </div>
-              <ol style={{ margin: '0 0 0.4rem 1.2rem', padding: 0, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                <li>Copy <code>.env.example</code> to <code>.env</code> in the project root: <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 4px', borderRadius: '3px' }}>copy .env.example .env</code></li>
-                <li>Get a free API key from <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>console.groq.com/keys</a></li>
-                <li>In <code>.env</code>, set: <code style={{ background: 'rgba(0,0,0,0.3)', padding: '1px 4px', borderRadius: '3px' }}>GROQ_API_KEY=gsk_your_key_here</code></li>
-                <li>Click "Test Health Check" above to reload configuration.</li>
-              </ol>
-            </div>
-          )}
-
-          <div className="form-group" style={{
-            padding: '0.85rem 1rem',
+          <div style={{
+            padding: '0.9rem 1rem',
             background: 'rgba(255, 255, 255, 0.02)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
+            border: '1px solid rgba(255, 255, 255, 0.1)',
             borderRadius: '8px',
             marginBottom: '1rem'
           }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
-              <label className="form-label" style={{ margin: 0, fontWeight: 600 }}>✦ Configure Grok / Groq API Key</label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+              <label className="form-label" style={{ margin: 0, fontWeight: 600 }}>✦ Your Provider, Model & API Key</label>
               <span style={{
                 fontSize: '0.72rem',
                 fontWeight: 600,
                 padding: '2px 8px',
                 borderRadius: '4px',
-                background: healthStatus.groqConfigured ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
-                color: healthStatus.groqConfigured ? '#10b981' : '#f59e0b'
+                background: hasActiveUserKey ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                color: hasActiveUserKey ? '#10b981' : '#f59e0b'
               }}>
-                {healthStatus.keyStatus || 'Not Configured'}
+                {hasActiveUserKey ? `Saved in Browser (${maskApiKeyPreview(userApiKey)})` : (provider === 'server_default' && hasServerFallback ? 'Using Server Default' : 'No User Key Set')}
               </span>
             </div>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
-              <input
-                type="password"
-                className="form-input"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Paste key (starts with gsk_ or xai-...)"
-              />
-              <button
-                className="btn btn-primary btn-sm"
-                disabled={isSavingKey || !apiKeyInput.trim()}
-                onClick={handleSaveApiKey}
+
+            <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+              <label className="form-label">AI Provider</label>
+              <select
+                className="form-select"
+                value={provider}
+                onChange={(e) => handleProviderChange(e.target.value)}
               >
-                {isSavingKey ? 'Saving...' : 'Save Key'}
-              </button>
+                <option value="xai">xAI Grok (api.x.ai)</option>
+                <option value="groq">Groq Cloud (api.groq.com)</option>
+                <option value="openai_compatible">OpenAI-Compatible Provider (Custom Base URL)</option>
+                <option value="server_default">Server Default (Optional Host Key)</option>
+              </select>
             </div>
-            <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.35rem', marginBottom: 0 }}>
-              Saved securely to server's .env file. Never exposed in browser storage. Free Groq key: <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>console.groq.com/keys</a> • xAI Grok: <a href="https://console.x.ai/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>console.x.ai</a>
+
+            {provider === 'openai_compatible' && (
+              <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+                <label className="form-label">API Base URL (OpenAI Chat Completions Compatible)</label>
+                <input
+                  type="text"
+                  className="form-input"
+                  value={customBaseUrl}
+                  onChange={(e) => setCustomBaseUrl(e.target.value)}
+                  placeholder="https://api.openai.com/v1 (or https://openrouter.ai/api/v1)"
+                />
+                <p style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
+                  Targets OpenAI-compatible <code>/chat/completions</code> endpoints. Providers using custom schemas (such as Anthropic Messages or native Gemini REST) require a dedicated backend adapter.
+                </p>
+              </div>
+            )}
+
+            {provider !== 'server_default' && (
+              <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+                <label className="form-label">
+                  Model ID {provider === 'openai_compatible' ? '(Required)' : ''}
+                </label>
+                {provider === 'xai' ? (
+                  <select className="form-select" value={model} onChange={(e) => setModel(e.target.value)}>
+                    <option value="grok-4.7">grok-4.7 (xAI Flagship • Recommended)</option>
+                    <option value="grok-4.6">grok-4.6 (xAI)</option>
+                    <option value="grok-4.5">grok-4.5 (xAI)</option>
+                  </select>
+                ) : provider === 'groq' ? (
+                  <select className="form-select" value={model} onChange={(e) => setModel(e.target.value)}>
+                    <option value="llama-3.3-70b-versatile">llama-3.3-70b-versatile (Groq • Recommended)</option>
+                    <option value="llama-3.1-8b-instant">llama-3.1-8b-instant (Groq • Fast)</option>
+                    <option value="mixtral-8x7b-32768">mixtral-8x7b-32768 (Groq • MoE 32k)</option>
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    className="form-input"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder="e.g. gpt-4o-mini, deepseek-chat, meta-llama/llama-3.3-70b-instruct"
+                  />
+                )}
+              </div>
+            )}
+
+            {provider !== 'server_default' && (
+              <div className="form-group" style={{ marginBottom: '0.65rem' }}>
+                <div className="flex justify-between items-center">
+                  <label className="form-label">Your API Key</label>
+                  <button
+                    type="button"
+                    className="auth-toggle-pwd"
+                    onClick={() => setShowUserKey(!showUserKey)}
+                  >
+                    {showUserKey ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <input
+                  type={showUserKey ? 'text' : 'password'}
+                  className="form-input"
+                  value={userApiKey}
+                  onChange={(e) => setUserApiKey(e.target.value)}
+                  placeholder={provider === 'xai' ? 'Paste your xai-... key' : provider === 'groq' ? 'Paste your gsk_... key' : 'Paste your provider API key'}
+                />
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+              <button className="btn btn-primary btn-sm" onClick={handleSaveMyAiSettings}>
+                Save My AI Settings
+              </button>
+              {hasActiveUserKey && (
+                <button className="btn btn-ghost btn-sm" onClick={handleClearMyKey}>
+                  Clear My Key
+                </button>
+              )}
+            </div>
+            <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.45rem', marginBottom: 0 }}>
+              Stored only in your browser for account <code>{decodeURIComponent(getCurrentUserScope())}</code>. Keys: <a href="https://console.x.ai/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>xAI Console</a> • <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>Groq Console</a>
             </p>
           </div>
 
           <div className="form-group">
-            <label className="form-label">Backend API Base URL</label>
+            <label className="form-label">Backend Proxy URL (Render)</label>
             <div style={{ display: 'flex', gap: '0.5rem' }}>
               <input
                 type="text"
                 className="form-input"
                 value={apiUrl}
                 onChange={(e) => setApiUrl(e.target.value)}
-                placeholder="http://localhost:5000"
+                placeholder="https://modified-project-repo.onrender.com"
               />
-              <button className="btn btn-secondary btn-sm" onClick={handleSaveUrl}>Save</button>
+              <button className="btn btn-secondary btn-sm" onClick={handleSaveUrl}>Save URL</button>
               <button className="btn btn-ghost btn-sm" onClick={handleResetUrl}>Reset</button>
             </div>
             <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
-              Default: http://localhost:5000. Configures the single source of truth for all API calls.
+              Routes AI requests securely over HTTPS without exposing your key in server logs or shared storage.
             </p>
           </div>
 
-          <div className="form-group">
-            <label className="form-label">Selected Model</label>
-            <select
-              className="form-select"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-            >
-              <optgroup label="xAI Grok (Requires XAI_API_KEY)">
-                <option value="grok-4.7">Grok 4.7 (xAI • Recommended)</option>
-                <option value="grok-4.6">Grok 4.6 (xAI)</option>
-                <option value="grok-4.5">Grok 4.5 (xAI)</option>
-              </optgroup>
-              <optgroup label="Groq Cloud (Requires GROQ_API_KEY)">
-                <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile (Groq • Recommended)</option>
-                <option value="llama-3.1-8b-instant">Llama 3.1 8B Instant (Groq • Ultra Fast)</option>
-                <option value="mixtral-8x7b-32768">Mixtral 8x7B (Groq • MoE 32k Context)</option>
-              </optgroup>
-            </select>
-          </div>
-
-          <div style={{ marginTop: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+          <div style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
               <button className="btn btn-secondary btn-sm" onClick={handleTestConnection} disabled={testResult?.testing}>
                 {testResult?.testing ? 'Testing Live Generation...' : 'Test AI Generation'}
@@ -4473,14 +4651,10 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
               </div>
             )}
           </div>
-
-          <p style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginTop: '1.25rem', marginBottom: 0, lineHeight: 1.4 }}>
-            🔒 Security Architecture: To protect your credentials, API keys are never stored in the browser or exposed in frontend code. Set GROQ_API_KEY in .env on the server.
-          </p>
         </div>
         <div className="modal-footer">
           <button className="btn btn-secondary" onClick={onClose}>Close</button>
-          <button className="btn btn-primary" onClick={handleSave}>Save Preferences</button>
+          <button className="btn btn-primary" onClick={handleSave}>Save My Settings</button>
         </div>
       </div>
     </div>
@@ -5185,10 +5359,11 @@ function App() {
   }, []);
 
   useEffect(() => {
+    setBackendHealth((prev) => ({ ...prev, generationStatus: 'untested', generationError: null }));
     refreshBackendHealth();
     const interval = setInterval(refreshBackendHealth, 30000);
     return () => clearInterval(interval);
-  }, [refreshBackendHealth]);
+  }, [refreshBackendHealth, currentUser?.email, currentUser?.id]);
 
   // User-Scoped Resumes Manager State
   const [resumes, setResumes] = useState(() => {
@@ -5519,36 +5694,42 @@ return (
       </nav>
 
       <div className="navbar-actions">
-        <button
-          className={`backend-status-pill ${backendHealth.reachable ? (backendHealth.generationStatus === 'verified' ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`}
-          onClick={() => setShowSettingsModal(true)}
-          title={
-            backendHealth.reachable
-              ? (backendHealth.groqConfigured
-                  ? (backendHealth.generationStatus === 'verified'
-                      ? `Backend Online (port ${backendHealth.port}) • ${backendHealth.provider} Verified`
-                      : backendHealth.generationStatus === 'failed'
-                        ? `Backend Online (port ${backendHealth.port}) • Generation Error: ${backendHealth.generationError || 'Check Settings'}`
-                        : `Backend Online (port ${backendHealth.port}) • Key Configured (Untested — click AI Settings to run test generation)`)
-                  : `Backend Online (port ${backendHealth.port}) • No AI Key Configured`)
-              : `Backend Offline (${backendHealth.baseUrl || getDisplayApiUrl()} unreachable) • Click for setup steps`
-          }
-        >
-          <span className="status-dot"></span>
-          <span className="status-label">
-            {!backendHealth.checked
-              ? 'Connecting...'
-              : (backendHealth.reachable
-                  ? (backendHealth.groqConfigured
+        {(() => {
+          const userAi = getUserAiSettings(backendHealth);
+          const hasAnyAiKey = userAi.hasUserKey || (userAi.provider === 'server_default' && backendHealth.groqConfigured);
+          return (
+            <button
+              className={`backend-status-pill ${backendHealth.reachable ? (backendHealth.generationStatus === 'verified' ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`}
+              onClick={() => setShowSettingsModal(true)}
+              title={
+                backendHealth.reachable
+                  ? (hasAnyAiKey
                       ? (backendHealth.generationStatus === 'verified'
-                          ? 'AI Verified'
+                          ? `Backend Online • ${AI_PROVIDER_INFO[userAi.provider]?.label || backendHealth.provider} Verified`
                           : backendHealth.generationStatus === 'failed'
-                            ? 'AI Error'
-                            : 'Key Configured')
-                      : 'Key Missing')
-                  : 'Backend Offline')}
-          </span>
-        </button>
+                            ? `Backend Online • Generation Error: ${backendHealth.generationError || 'Check AI Settings'}`
+                            : `Backend Online • ${userAi.hasUserKey ? 'Your Key Saved (Untested)' : 'Server Key (Untested)'} — click AI Settings to test generation`)
+                      : `Backend Online • Click AI Settings to add your own provider API key`)
+                  : `Backend Offline (${backendHealth.baseUrl || getDisplayApiUrl()} unreachable) • Click for setup steps`
+              }
+            >
+              <span className="status-dot"></span>
+              <span className="status-label">
+                {!backendHealth.checked
+                  ? 'Connecting...'
+                  : (backendHealth.reachable
+                      ? (hasAnyAiKey
+                          ? (backendHealth.generationStatus === 'verified'
+                              ? 'AI Verified'
+                              : backendHealth.generationStatus === 'failed'
+                                ? 'AI Error'
+                                : (userAi.hasUserKey ? 'Key Saved (Untested)' : 'Key Configured'))
+                          : 'Key Needed')
+                      : 'Backend Offline')}
+              </span>
+            </button>
+          );
+        })()}
 
         <button
           className="btn-icon"
