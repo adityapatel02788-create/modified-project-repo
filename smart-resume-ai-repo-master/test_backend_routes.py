@@ -282,6 +282,179 @@ def test_groq_chat_byok_request_settings():
     print("✓ test_groq_chat_byok_request_settings PASSED")
 
 
+def test_gemini_byok_adapter_and_routes():
+    import io
+    from contextlib import redirect_stdout
+    from unittest import mock
+
+    def _mock_response(status_code, payload):
+        resp = mock.MagicMock()
+        resp.status_code = status_code
+        resp.ok = 200 <= status_code < 300
+        resp.reason = 'Error'
+        resp.text = ''
+        resp.json.return_value = payload
+        return resp
+
+    def _run():
+        before_env = {}
+        for p in ['.env', 'backend/.env']:
+            if os.path.exists(p):
+                with open(p, 'r', encoding='utf-8') as f:
+                    before_env[p] = f.read()
+
+        # 1. Status metadata exposes native 'gemini' adapter and non-deprecated supported models
+        st = client.get('/api/ai/status').get_json()
+        assert 'gemini' in st.get('adapters', []), st
+        gemini_models = st.get('supported_models', {}).get('gemini', [])
+        assert 'gemini-3.8-flash' in gemini_models, gemini_models
+        for deprecated in ('gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.5-flash', 'gemini-2.5-pro'):
+            assert deprecated not in gemini_models, f"Deprecated model {deprecated} must not be advertised"
+
+        # 2. CORS preflight still allows X-AI-API-Key
+        pre = client.options(
+            '/api/groq-chat',
+            headers={
+                'Origin': 'https://modified-project-repo-bwwj.vercel.app',
+                'Access-Control-Request-Method': 'POST',
+                'Access-Control-Request-Headers': 'Content-Type, X-AI-API-Key',
+            },
+        )
+        assert pre.status_code == 200
+        assert 'x-ai-api-key' in pre.headers.get('Access-Control-Allow-Headers', '').lower()
+
+        # 3. Chat endpoint routes to native Gemini REST endpoint with x-goog-api-key header (never URL param or Bearer)
+        gemini_ok_payload = {
+            'candidates': [{
+                'content': {
+                    'parts': [{'text': 'Gemini BYOK connected'}]
+                },
+                'finishReason': 'STOP',
+            }]
+        }
+        with mock.patch('requests.post', return_value=_mock_response(200, gemini_ok_payload)) as m_post:
+            res = client.post(
+                '/api/groq-chat',
+                headers={
+                    'Origin': 'https://modified-project-repo-bwwj.vercel.app',
+                    'X-AI-API-Key': 'AIzaTestGeminiKey99998888',
+                },
+                json={
+                    'prompt': 'Reply OK',
+                    'system_instruction': 'Be concise.',
+                    'provider': 'gemini',
+                    'model': 'gemini-3.8-flash',
+                },
+            )
+            assert res.status_code == 200, res.get_json()
+            body = res.get_json()
+            assert body['success'] is True
+            assert body['provider'] == 'gemini'
+            assert body['model'] == 'gemini-3.8-flash'
+            assert body['text'] == 'Gemini BYOK connected'
+            assert 'AIzaTestGeminiKey99998888' not in str(body)
+
+            called_url = m_post.call_args[0][0]
+            called_headers = m_post.call_args[1]['headers']
+            called_json = m_post.call_args[1]['json']
+            assert called_url == 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent'
+            assert '?key=' not in called_url
+            assert called_headers.get('x-goog-api-key') == 'AIzaTestGeminiKey99998888'
+            assert 'Authorization' not in called_headers
+            assert called_json['systemInstruction']['parts'][0]['text'] == 'Be concise.'
+            assert called_json['contents'][0]['parts'][0]['text'] == 'Reply OK'
+            assert os.environ.get('GEMINI_API_KEY') is None
+
+        # 4. Other existing AI routes (/api/ai/suggest-summary, /api/ai/cover-letter) use Gemini BYOK cleanly
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'candidates': [{'content': {'parts': [{'text': 'Executive summary via Gemini.'}]}}]
+        })) as m_post:
+            sum_res = client.post(
+                '/api/ai/suggest-summary',
+                headers={'X-AI-API-Key': 'AIzaTestGeminiKey99998888'},
+                json={'role': 'Backend Engineer', 'skills': 'Python, Flask', 'provider': 'gemini', 'model': 'gemini-3.5-flash-lite'},
+            )
+            assert sum_res.status_code == 200, sum_res.get_json()
+            assert sum_res.get_json()['provider'] == 'gemini'
+            assert 'gemini-3.5-flash-lite:generateContent' in m_post.call_args[0][0]
+
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'candidates': [{'content': {'parts': [{'text': 'Dear Hiring Manager...'}]}}]
+        })) as m_post:
+            cl_res = client.post(
+                '/api/ai/cover-letter',
+                headers={'X-AI-API-Key': 'AIzaTestGeminiKey99998888'},
+                json={'company': 'Google', 'role': 'Software Engineer', 'provider': 'gemini', 'model': 'gemini-3.1-pro-preview'},
+            )
+            assert cl_res.status_code == 200, cl_res.get_json()
+            assert cl_res.get_json()['provider'] == 'gemini'
+            assert 'gemini-3.1-pro-preview:generateContent' in m_post.call_args[0][0]
+
+        # 5. Deprecated Gemini models are rejected cleanly without silent fallback
+        for old_model in ('gemini-1.5-flash', 'gemini-2.5-pro'):
+            dep_res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': 'AIzaTestGeminiKey99998888'},
+                json={'prompt': 'Hi', 'provider': 'gemini', 'model': old_model},
+            )
+            assert dep_res.status_code == 400, dep_res.get_json()
+            assert dep_res.get_json()['error_type'] == 'model_unavailable'
+
+        # 6. Gemini upstream errors (400 API_KEY_INVALID, 403, 404, 429 RESOURCE_EXHAUSTED) redact keys in response & logs
+        log_buf = io.StringIO()
+        with redirect_stdout(log_buf):
+            for up_code, up_payload, exp_http, exp_type in [
+                (
+                    400,
+                    {'error': {'code': 400, 'message': 'API key not valid for AIzaTestGeminiSecret7777', 'status': 'INVALID_ARGUMENT', 'details': [{'reason': 'API_KEY_INVALID'}]}},
+                    401,
+                    'invalid_credentials',
+                ),
+                (
+                    403,
+                    {'error': {'code': 403, 'message': 'Permission denied for AIzaTestGeminiSecret7777', 'status': 'PERMISSION_DENIED'}},
+                    403,
+                    'forbidden',
+                ),
+                (
+                    404,
+                    {'error': {'code': 404, 'message': 'models/gemini-unknown is not found', 'status': 'NOT_FOUND'}},
+                    404,
+                    'model_unavailable',
+                ),
+                (
+                    429,
+                    {'error': {'code': 429, 'message': 'Quota exceeded for AIzaTestGeminiSecret7777', 'status': 'RESOURCE_EXHAUSTED'}},
+                    429,
+                    'rate_limit',
+                ),
+            ]:
+                with mock.patch('requests.post', return_value=_mock_response(up_code, up_payload)):
+                    err_res = client.post(
+                        '/api/groq-chat',
+                        headers={
+                            'Origin': 'https://modified-project-repo-bwwj.vercel.app',
+                            'X-AI-API-Key': 'AIzaTestGeminiSecret7777',
+                        },
+                        json={'prompt': 'Reply OK', 'provider': 'gemini', 'model': 'gemini-3.8-flash'},
+                    )
+                    assert err_res.status_code == exp_http, (up_code, err_res.status_code, err_res.get_json())
+                    err_body = err_res.get_json()
+                    assert err_body['error_type'] == exp_type, err_body
+                    assert 'AIzaTestGeminiSecret7777' not in str(err_body)
+                    assert err_res.headers.get('Access-Control-Allow-Origin') == 'https://modified-project-repo-bwwj.vercel.app'
+                    assert 'x-ai-api-key' in err_res.headers.get('Access-Control-Allow-Headers', '').lower()
+
+        assert 'AIzaTestGeminiSecret7777' not in log_buf.getvalue()
+
+        for p, prev in before_env.items():
+            with open(p, 'r', encoding='utf-8') as f:
+                assert f.read() == prev, f"{p} must never be modified by Gemini BYOK requests"
+
+    _without_server_ai_env(_run)
+    print("✓ test_gemini_byok_adapter_and_routes PASSED")
+
+
 if __name__ == '__main__':
     print("==================================================")
     print("STARTING BACKEND FLASK ROUTE INTEGRATION TESTS")
@@ -295,6 +468,7 @@ if __name__ == '__main__':
     test_configured_key()
     test_configure_key_endpoint()
     test_groq_chat_byok_request_settings()
+    test_gemini_byok_adapter_and_routes()
     print("==================================================")
     print("ALL BACKEND FLASK ROUTE TESTS PASSED!")
     print("==================================================")

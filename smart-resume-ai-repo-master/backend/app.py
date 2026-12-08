@@ -103,6 +103,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import urllib.request
 import urllib.error
+from urllib.parse import quote
 import ssl
 import socket
 import requests
@@ -149,6 +150,7 @@ init_db()
 
 XAI_API_URL = 'https://api.x.ai/v1/chat/completions'
 GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions'
+GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
 OBSOLETE_XAI_MODELS = frozenset({
     'grok-beta',
     'grok-2',
@@ -156,8 +158,29 @@ OBSOLETE_XAI_MODELS = frozenset({
     'grok-2-1212',
     'grok-vision-beta',
 })
+OBSOLETE_GEMINI_MODELS = frozenset({
+    'gemini-1.0-pro',
+    'gemini-1.0-pro-001',
+    'gemini-1.5-flash',
+    'gemini-1.5-flash-latest',
+    'gemini-1.5-flash-8b',
+    'gemini-1.5-pro',
+    'gemini-1.5-pro-latest',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-exp',
+    'gemini-2.0-pro-exp',
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-3.5-flash',
+})
 SUPPORTED_XAI_MODELS = ('grok-4.7', 'grok-4.6', 'grok-4.5')
 SUPPORTED_GROQ_MODELS = ('llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768')
+SUPPORTED_GEMINI_MODELS = (
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-pro-preview',
+    'gemini-3-flash-preview',
+)
 
 
 def _get_default_xai_model() -> str:
@@ -168,6 +191,13 @@ def _get_default_xai_model() -> str:
 def _get_default_groq_model() -> str:
     val = os.environ.get('GROQ_MODEL', '').strip()
     return val or 'llama-3.3-70b-versatile'
+
+
+def _get_default_gemini_model() -> str:
+    val = os.environ.get('GEMINI_MODEL', '').strip()
+    if val.lower().startswith('models/'):
+        val = val[len('models/'):]
+    return val if val and val.lower() not in OBSOLETE_GEMINI_MODELS else 'gemini-3.8-flash'
 
 
 def _read_ai_env_var(var_name: str) -> str:
@@ -233,7 +263,7 @@ def _build_ai_status_payload() -> dict:
     elif gemini_key:
         active_provider = 'gemini'
         provider_name = 'Google Gemini'
-        default_model = 'gemini-1.5-flash'
+        default_model = _get_default_gemini_model()
         active_masked = _mask_secret_preview(gemini_key)
     else:
         active_provider = 'none'
@@ -250,17 +280,19 @@ def _build_ai_status_payload() -> dict:
         'provider': provider_name,
         'default_model': default_model,
         'byok_supported': True,
-        'adapters': ['xai', 'groq', 'openai_compatible'],
+        'adapters': ['xai', 'groq', 'gemini', 'openai_compatible'],
         'supported_models': {
             'xai': list(SUPPORTED_XAI_MODELS),
             'groq': list(SUPPORTED_GROQ_MODELS),
+            'gemini': list(SUPPORTED_GEMINI_MODELS),
         },
         'key_status': active_masked,
         'xai_key_status': _mask_secret_preview(xai_key),
         'groq_key_status': _mask_secret_preview(groq_key),
+        'gemini_key_status': _mask_secret_preview(gemini_key),
         'gemini_configured': bool(gemini_key),
         'verification_note': (
-            'Server fallback key is optional. Users can configure their own BYOK provider, key, and model in AI Settings (stored per account in browser).'
+            'Server fallback key is optional. Users can configure their own BYOK provider (xAI, Groq, Google Gemini, or OpenAI-compatible), key, and model in AI Settings (stored per account in browser).'
         ),
     }
 
@@ -1579,12 +1611,94 @@ def _parse_openai_chat_response(result: dict) -> str:
     return result['choices'][0]['message']['content'].strip()
 
 
-# Schema handlers allow registering non-OpenAI providers (e.g. 'anthropic_messages') without rewriting routing logic
+def _build_gemini_request(api_key: str, target_model: str, messages: list, endpoint_url: str) -> tuple[str, dict, dict]:
+    """Request builder for native Google Gemini generateContent REST API using x-goog-api-key header."""
+    clean_model = (target_model or _get_default_gemini_model()).strip()
+    if clean_model.lower().startswith('models/'):
+        clean_model = clean_model[len('models/'):]
+    base_url = (endpoint_url or GEMINI_API_BASE_URL).rstrip('/')
+    req_url = f"{base_url}/{quote(clean_model, safe='-._')}:generateContent"
+
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': 'SmartResumeAI-Server/4.5',
+    }
+    if api_key:
+        headers['x-goog-api-key'] = api_key
+
+    system_parts = []
+    contents = []
+    for msg in messages:
+        role = (msg.get('role') or 'user').lower()
+        text = msg.get('content') or ''
+        if not text:
+            continue
+        if role == 'system':
+            system_parts.append({'text': text})
+        else:
+            gemini_role = 'model' if role == 'assistant' else 'user'
+            contents.append({'role': gemini_role, 'parts': [{'text': text}]})
+
+    if not contents:
+        contents = [{'role': 'user', 'parts': [{'text': ''}]}]
+
+    payload = {
+        'contents': contents,
+        'generationConfig': {
+            'temperature': 0.4,
+            'maxOutputTokens': 1200,
+        },
+    }
+    if system_parts:
+        payload['systemInstruction'] = {'parts': system_parts}
+
+    return req_url, headers, payload
+
+
+def _parse_gemini_response(result: dict) -> str:
+    """Response parser for native Google Gemini generateContent JSON responses."""
+    prompt_feedback = result.get('promptFeedback') or {}
+    if prompt_feedback.get('blockReason') and not result.get('candidates'):
+        raise ValueError(f"Gemini blocked request (blockReason: {prompt_feedback.get('blockReason')})")
+
+    candidates = result.get('candidates') or []
+    if not candidates:
+        raise ValueError('Gemini returned no candidates')
+
+    first = candidates[0] if isinstance(candidates[0], dict) else {}
+    parts = ((first.get('content') or {}).get('parts')) or []
+    answer_texts = [
+        p['text']
+        for p in parts
+        if isinstance(p, dict) and isinstance(p.get('text'), str) and p['text'] and not p.get('thought')
+    ]
+    if not answer_texts:
+        answer_texts = [
+            p['text']
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get('text'), str) and p['text']
+        ]
+    combined = ''.join(answer_texts).strip()
+    if combined:
+        return combined
+
+    finish_reason = first.get('finishReason')
+    if finish_reason and finish_reason not in ('STOP', 'MAX_TOKENS'):
+        raise ValueError(f"Gemini stopped generation (finishReason: {finish_reason})")
+    return ''
+
+
+# Schema handlers allow registering non-OpenAI providers without rewriting routing logic
 AI_SCHEMA_HANDLERS = {
     'openai_chat': {
         'build_request': _build_openai_chat_request,
         'parse_response': _parse_openai_chat_response,
-    }
+    },
+    'gemini_generate_content': {
+        'build_request': _build_gemini_request,
+        'parse_response': _parse_gemini_response,
+    },
 }
 
 # Built-in provider adapters (custom non-OpenAI services need their own schema handler + entry here)
@@ -1602,6 +1716,13 @@ AI_PROVIDER_ADAPTERS = {
         'endpoint': GROQ_API_URL,
         'console_url': 'https://console.groq.com/keys',
         'default_model': _get_default_groq_model,
+    },
+    'gemini': {
+        'title': 'Google Gemini',
+        'schema': 'gemini_generate_content',
+        'endpoint': GEMINI_API_BASE_URL,
+        'console_url': 'https://aistudio.google.com/apikey',
+        'default_model': _get_default_gemini_model,
     },
     'openai_compatible': {
         'title': 'OpenAI-Compatible Provider',
@@ -1659,9 +1780,17 @@ def _extract_provider_http_error(resp) -> str:
         err_val = parsed.get('error')
         if isinstance(err_val, dict):
             msg = err_val.get('message') or err_val.get('error') or ''
-            code = err_val.get('code') or err_val.get('type') or ''
-            if msg and code:
-                return f"{msg} ({code})"
+            code = err_val.get('status') or err_val.get('code') or err_val.get('type') or ''
+            details = err_val.get('details')
+            reason = ''
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and item.get('reason'):
+                        reason = str(item['reason'])
+                        break
+            tag = reason or code
+            if msg and tag:
+                return f"{msg} ({tag})"
             if msg:
                 return str(msg)
         elif isinstance(err_val, str) and err_val.strip():
@@ -1701,10 +1830,17 @@ def resolve_ai_provider_and_model(
     byok_key = (user_api_key or '').strip()
     byok_base = (user_base_url or '').strip()
 
+    req_norm = req_lower[len('models/'):] if req_lower.startswith('models/') else req_lower
     if req_lower in OBSOLETE_XAI_MODELS:
         return (
             None, None, req_model, None,
             f"xAI model '{req_model}' is retired and no longer supported. Select a current model such as '{_get_default_xai_model()}'.",
+            400, 'model_unavailable', 'none'
+        )
+    if req_norm in OBSOLETE_GEMINI_MODELS:
+        return (
+            None, None, req_model, None,
+            f"Google Gemini model '{req_model}' is deprecated or retired. Select a currently supported model such as '{_get_default_gemini_model()}'.",
             400, 'model_unavailable', 'none'
         )
 
@@ -1714,6 +1850,8 @@ def resolve_ai_provider_and_model(
         if not prov:
             if byok_base:
                 prov = 'openai_compatible'
+            elif byok_key.startswith('AIza') or req_norm.startswith('gemini'):
+                prov = 'gemini'
             elif byok_key.startswith('xai-') or req_lower.startswith('grok'):
                 prov = 'xai'
             else:
@@ -1744,7 +1882,7 @@ def resolve_ai_provider_and_model(
                 )
             return ('openai_compatible', byok_key, req_model, endpoint_url, None, 200, None, 'user_byok')
 
-        # Standard built-in providers: 'xai' or 'groq'
+        # Standard built-in providers: 'xai', 'groq', or 'gemini'
         adapter = AI_PROVIDER_ADAPTERS[prov]
         if not byok_key:
             return (
@@ -1759,24 +1897,65 @@ def resolve_ai_provider_and_model(
                 "This key starts with 'gsk_' (Groq Cloud), while xAI Grok is selected. Switch Provider to Groq Cloud or enter an 'xai-' API key.",
                 400, 'invalid_credentials', 'user_byok'
             )
+        if prov == 'xai' and byok_key.startswith('AIza'):
+            return (
+                None, None, req_model, adapter['endpoint'],
+                "This key starts with 'AIza' (Google AI Studio / Gemini), while xAI Grok is selected. Switch Provider to Google Gemini or enter an 'xai-' API key.",
+                400, 'invalid_credentials', 'user_byok'
+            )
         if prov == 'groq' and byok_key.startswith('xai-'):
             return (
                 None, None, req_model, adapter['endpoint'],
                 "This key starts with 'xai-' (xAI Grok), while Groq Cloud is selected. Switch Provider to xAI Grok or enter a 'gsk_' API key.",
                 400, 'invalid_credentials', 'user_byok'
             )
+        if prov == 'groq' and byok_key.startswith('AIza'):
+            return (
+                None, None, req_model, adapter['endpoint'],
+                "This key starts with 'AIza' (Google AI Studio / Gemini), while Groq Cloud is selected. Switch Provider to Google Gemini or enter a 'gsk_' API key.",
+                400, 'invalid_credentials', 'user_byok'
+            )
+        if prov == 'gemini' and byok_key.startswith('gsk_'):
+            return (
+                None, None, req_model, adapter['endpoint'],
+                "This key starts with 'gsk_' (Groq Cloud), while Google Gemini is selected. Switch Provider to Groq Cloud or enter a Google AI Studio key.",
+                400, 'invalid_credentials', 'user_byok'
+            )
+        if prov == 'gemini' and byok_key.startswith('xai-'):
+            return (
+                None, None, req_model, adapter['endpoint'],
+                "This key starts with 'xai-' (xAI Grok), while Google Gemini is selected. Switch Provider to xAI Grok or enter a Google AI Studio key.",
+                400, 'invalid_credentials', 'user_byok'
+            )
 
         target_model = req_model or adapter['default_model']()
-        if prov == 'groq' and target_model.lower().startswith('grok'):
+        target_norm = target_model.lower()
+        if target_norm.startswith('models/'):
+            target_model = target_model[len('models/'):]
+            target_norm = target_model.lower()
+
+        if prov == 'groq' and target_norm.startswith('grok'):
             return (
                 None, None, target_model, adapter['endpoint'],
                 f"Model '{target_model}' belongs to xAI Grok, not Groq Cloud. Switch Provider to xAI Grok or select a Groq model.",
                 400, 'model_unavailable', 'user_byok'
             )
-        if prov == 'xai' and not target_model.lower().startswith('grok'):
+        if prov == 'groq' and target_norm.startswith('gemini'):
+            return (
+                None, None, target_model, adapter['endpoint'],
+                f"Model '{target_model}' belongs to Google Gemini, not Groq Cloud. Switch Provider to Google Gemini or select a Groq model.",
+                400, 'model_unavailable', 'user_byok'
+            )
+        if prov == 'xai' and not target_norm.startswith('grok'):
             return (
                 None, None, target_model, adapter['endpoint'],
                 f"Model '{target_model}' is not an xAI Grok model. Select a Grok model such as '{_get_default_xai_model()}'.",
+                400, 'model_unavailable', 'user_byok'
+            )
+        if prov == 'gemini' and not target_norm.startswith('gemini'):
+            return (
+                None, None, target_model, adapter['endpoint'],
+                f"Model '{target_model}' is not a Google Gemini model. Select a Gemini model such as '{_get_default_gemini_model()}'.",
                 400, 'model_unavailable', 'user_byok'
             )
 
@@ -1785,6 +1964,7 @@ def resolve_ai_provider_and_model(
     # 2. Optional Server Fallback (only when user did not supply BYOK settings)
     xai_key = get_xai_api_key()
     groq_key = get_groq_api_key()
+    gemini_key = get_gemini_api_key()
 
     if req_lower.startswith('grok'):
         if not xai_key:
@@ -1794,6 +1974,15 @@ def resolve_ai_provider_and_model(
                 503, 'not_configured', 'server_optional'
             )
         return ('xai', xai_key, req_model, XAI_API_URL, None, 200, None, 'server_optional')
+
+    if req_norm.startswith('gemini'):
+        if not gemini_key:
+            return (
+                None, None, req_model, GEMINI_API_BASE_URL,
+                f"No Gemini key configured for '{req_model}'. Open AI Settings and enter your own Google AI Studio API key (stored in your browser).",
+                503, 'not_configured', 'server_optional'
+            )
+        return ('gemini', gemini_key, req_model, GEMINI_API_BASE_URL, None, 200, None, 'server_optional')
 
     if req_model:
         if not groq_key:
@@ -1808,6 +1997,8 @@ def resolve_ai_provider_and_model(
         return ('xai', xai_key, _get_default_xai_model(), XAI_API_URL, None, 200, None, 'server_optional')
     if groq_key:
         return ('groq', groq_key, _get_default_groq_model(), GROQ_API_URL, None, 200, None, 'server_optional')
+    if gemini_key:
+        return ('gemini', gemini_key, _get_default_gemini_model(), GEMINI_API_BASE_URL, None, 200, None, 'server_optional')
 
     return (
         None, None, None, None,
@@ -1844,7 +2035,7 @@ def call_provider_chat_completion(
     messages.append({'role': 'user', 'content': prompt})
 
     req_url, headers, payload = schema_handler['build_request'](api_key, target_model, messages, target_url)
-    secrets_to_redact = [api_key, get_xai_api_key(), get_groq_api_key()]
+    secrets_to_redact = [api_key, get_xai_api_key(), get_groq_api_key(), get_gemini_api_key()]
 
     try:
         resp = requests.post(
@@ -1881,7 +2072,8 @@ def call_provider_chat_completion(
             if content:
                 return content, None, 200, None, target_model
         except Exception as e:
-            return None, f"{provider_title} returned malformed response (ensure endpoint uses OpenAI Chat Completions format): {e}", 502, 'malformed_response', target_model
+            format_hint = ' (ensure endpoint uses OpenAI Chat Completions format)' if adapter['schema'] == 'openai_chat' else ''
+            return None, f"{provider_title} returned malformed response{format_hint}: {e}", 502, 'malformed_response', target_model
         return None, f"{provider_title} returned an empty response for model '{target_model}'.", 502, 'empty_response', target_model
 
     upstream_status = int(resp.status_code)
@@ -1889,39 +2081,50 @@ def call_provider_chat_completion(
     lower_reason = err_reason.lower()
     key_owner_label = 'your API key' if key_source == 'user_byok' else 'the configured API key'
 
-    if upstream_status == 401:
+    if upstream_status == 401 or (
+        upstream_status in (400, 403)
+        and any(w in lower_reason for w in ('api_key_invalid', 'api key not valid', 'invalid api key', 'api key expired'))
+    ):
         error_type = 'invalid_credentials'
-        detailed = f"Invalid or expired {provider_title} API key (HTTP 401): {err_reason}. Verify {key_owner_label} at {console_url}."
+        return_status = 401
+        detailed = f"Invalid or expired {provider_title} API key (HTTP {upstream_status}): {err_reason}. Verify {key_owner_label} at {console_url}."
     elif upstream_status == 402 or (
         upstream_status == 403 and any(w in lower_reason for w in ('credit', 'billing', 'balance', 'insufficient', 'payment', 'quota', 'spend'))
     ):
         error_type = 'insufficient_credits'
+        return_status = upstream_status
         detailed = f"{provider_title} account lacks billing credits or active quota (HTTP {upstream_status}): {err_reason}. Check billing & credits at {console_url}."
     elif upstream_status == 403:
         error_type = 'forbidden'
+        return_status = upstream_status
         hint = (
             f"Check {key_owner_label} permissions, active credits/billing at {console_url}, and access to model '{target_model}'."
-            if provider == 'xai' else
+            if provider in ('xai', 'gemini') else
             f"Verify permissions, billing, and model access at {console_url}."
         )
         detailed = f"{provider_title} denied access (HTTP 403 Forbidden): {err_reason}. {hint}"
+    elif upstream_status == 429 or 'resource_exhausted' in lower_reason:
+        error_type = 'rate_limit'
+        return_status = 429
+        quota_hint = f" Subject to {provider_title} quota and billing limits at {console_url}." if provider == 'gemini' else ''
+        detailed = f"{provider_title} rate limit or quota exceeded (HTTP {upstream_status}): {err_reason}.{quota_hint}"
     elif upstream_status == 404 or (
-        upstream_status == 400 and any(w in lower_reason for w in ('model', 'does not exist', 'not found', 'deprecated'))
+        upstream_status == 400 and any(w in lower_reason for w in ('model', 'does not exist', 'not found', 'deprecated', 'not supported for generatecontent'))
     ):
         error_type = 'model_unavailable'
+        return_status = upstream_status
         detailed = f"{provider_title} model '{target_model}' is unavailable or unsupported (HTTP {upstream_status}): {err_reason}."
     elif upstream_status == 400:
         error_type = 'bad_request'
+        return_status = upstream_status
         detailed = f"{provider_title} rejected request (HTTP 400): {err_reason}"
-    elif upstream_status == 429:
-        error_type = 'rate_limit'
-        detailed = f"{provider_title} rate limit or quota exceeded (HTTP 429): {err_reason}"
     else:
         error_type = 'provider_error'
+        return_status = upstream_status
         detailed = f"{provider_title} API error (HTTP {upstream_status}): {err_reason}"
 
     print(f"[AI] {provider_title} HTTP {upstream_status} ({error_type}) model='{target_model}' source={key_source}: {detailed}", flush=True)
-    return None, detailed, upstream_status, error_type, target_model
+    return None, detailed, return_status, error_type, target_model
 
 
 def call_groq_api(prompt, system_instruction=None, model=None):
@@ -1936,23 +2139,22 @@ def call_groq_api(prompt, system_instruction=None, model=None):
     return content, err
 
 
-def call_gemini_api(prompt, system_instruction=None, api_key=None, model='gemini-1.5-flash'):
-    key = api_key or get_gemini_api_key()
+def call_gemini_api(prompt, system_instruction=None, api_key=None, model=None):
+    """Calls native Google Gemini generateContent REST API using x-goog-api-key header (never URL query param)."""
+    key = (api_key or get_gemini_api_key() or '').strip()
     if not key:
         return None
-    try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-        payload_data = {"contents": [{"parts": [{"text": prompt}]}]}
-        if system_instruction:
-            payload_data["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-        payload = json.dumps(payload_data).encode('utf-8')
-        req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, context=get_ssl_context(), timeout=12) as response:
-            result = json.loads(response.read().decode('utf-8'))
-            return result['candidates'][0]['content']['parts'][0]['text'].strip()
-    except Exception as e:
-        print("Gemini API call failed:", _sanitize_mail_error(e, [key]))
-        return None
+    target_model = (model or _get_default_gemini_model()).strip()
+    content, _, _, _, _ = call_provider_chat_completion(
+        'gemini',
+        key,
+        target_model,
+        prompt,
+        system_instruction,
+        endpoint_url=GEMINI_API_BASE_URL,
+        key_source='server_optional',
+    )
+    return content
 
 
 def generate_ai_text_detailed(prompt, system_instruction=None, model=None, byok=None):
@@ -1993,17 +2195,18 @@ def generate_ai_text_detailed(prompt, system_instruction=None, model=None, byok=
                 'upstream_status': 200,
             }
         # Never silently fall back to server Gemini if the user explicitly sent their own BYOK key/provider
-        if key_source != 'user_byok' and gemini_key:
-            gemini_res = call_gemini_api(prompt, system_instruction, gemini_key)
+        if key_source != 'user_byok' and provider != 'gemini' and gemini_key:
+            default_gemini_model = _get_default_gemini_model()
+            gemini_res = call_gemini_api(prompt, system_instruction, gemini_key, model=default_gemini_model)
             if gemini_res:
                 return {
                     'text': gemini_res,
-                    'engine': 'Gemini AI',
+                    'engine': f"Google Gemini ({default_gemini_model})",
                     'error': None,
                     'status_code': 200,
                     'error_type': None,
                     'provider': 'gemini',
-                    'model': 'gemini-1.5-flash',
+                    'model': default_gemini_model,
                     'upstream_status': 200,
                 }
         return {
@@ -2019,18 +2222,29 @@ def generate_ai_text_detailed(prompt, system_instruction=None, model=None, byok=
 
     # Optional server Gemini fallback only when user didn't specify BYOK provider/key
     if key_source != 'user_byok' and route_err_type == 'not_configured' and not req_model and gemini_key:
-        gemini_res = call_gemini_api(prompt, system_instruction, gemini_key)
+        default_gemini_model = _get_default_gemini_model()
+        gemini_res = call_gemini_api(prompt, system_instruction, gemini_key, model=default_gemini_model)
         if gemini_res:
             return {
                 'text': gemini_res,
-                'engine': 'Gemini AI',
+                'engine': f"Google Gemini ({default_gemini_model})",
                 'error': None,
                 'status_code': 200,
                 'error_type': None,
                 'provider': 'gemini',
-                'model': 'gemini-1.5-flash',
+                'model': default_gemini_model,
                 'upstream_status': 200,
             }
+
+    inferred_provider = user_provider
+    if not inferred_provider and req_model:
+        req_str = str(req_model).lower()
+        if req_str.startswith('grok'):
+            inferred_provider = 'xai'
+        elif req_str.startswith('gemini') or req_str.startswith('models/gemini'):
+            inferred_provider = 'gemini'
+        else:
+            inferred_provider = 'groq'
 
     return {
         'text': None,
@@ -2038,7 +2252,7 @@ def generate_ai_text_detailed(prompt, system_instruction=None, model=None, byok=
         'error': route_err,
         'status_code': route_status or 503,
         'error_type': route_err_type or 'not_configured',
-        'provider': user_provider or ('xai' if (req_model and str(req_model).lower().startswith('grok')) else 'groq'),
+        'provider': inferred_provider or 'groq',
         'model': target_model,
         'upstream_status': None,
     }

@@ -143,13 +143,59 @@ function setApiBase(url) {
 const API_BASE = getApiBase();
 const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
 const XAI_DEFAULT_MODEL = 'grok-4.7';
+const GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash';
 const OBSOLETE_XAI_MODELS = ['grok-beta', 'grok-2', 'grok-2-latest', 'grok-2-1212', 'grok-vision-beta'];
+const OBSOLETE_GEMINI_MODELS = [
+  'gemini-1.0-pro', 'gemini-1.0-pro-001',
+  'gemini-1.5-flash', 'gemini-1.5-flash-latest', 'gemini-1.5-flash-8b',
+  'gemini-1.5-pro', 'gemini-1.5-pro-latest',
+  'gemini-2.0-flash', 'gemini-2.0-flash-exp', 'gemini-2.0-pro-exp',
+  'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash',
+];
+const GEMINI_MODEL_OPTIONS = [
+  { value: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Gemini 3.8 Flash • Recommended)' },
+  { value: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite (Flash-Lite • Fast & Low Latency)' },
+  { value: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview (Pro Preview • Advanced Reasoning)' },
+  { value: 'gemini-3-flash-preview', label: 'gemini-3-flash-preview (Flash Preview • Agentic & Coding)' },
+];
 const AI_PROVIDER_INFO = {
   xai: { label: 'xAI Grok', defaultModel: XAI_DEFAULT_MODEL, endpointHint: 'https://api.x.ai/v1/chat/completions', keyUrl: 'https://console.x.ai/' },
   groq: { label: 'Groq Cloud', defaultModel: GROQ_DEFAULT_MODEL, endpointHint: 'https://api.groq.com/openai/v1/chat/completions', keyUrl: 'https://console.groq.com/keys' },
+  gemini: { label: 'Google Gemini', defaultModel: GEMINI_DEFAULT_MODEL, endpointHint: 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent', keyUrl: 'https://aistudio.google.com/apikey' },
   openai_compatible: { label: 'OpenAI-Compatible API', defaultModel: '', endpointHint: 'Custom Base URL + /chat/completions', keyUrl: 'your provider console' },
   server_default: { label: 'Server Default (Optional)', defaultModel: GROQ_DEFAULT_MODEL, endpointHint: 'Render server optional key', keyUrl: '' },
 };
+const BYOK_PROVIDER_KEYS = ['xai', 'groq', 'gemini', 'openai_compatible'];
+
+function getDefaultModelForProvider(prov, serverHealth = null) {
+  if (prov === 'xai') return XAI_DEFAULT_MODEL;
+  if (prov === 'groq') return GROQ_DEFAULT_MODEL;
+  if (prov === 'gemini') return GEMINI_DEFAULT_MODEL;
+  if (prov === 'server_default') return (serverHealth && serverHealth.defaultModel) || GROQ_DEFAULT_MODEL;
+  return '';
+}
+
+function sanitizeModelForProvider(prov, rawModel, serverHealth = null) {
+  const mdl = (rawModel || '').trim();
+  const lower = mdl.toLowerCase();
+  if (prov === 'xai' && (!mdl || !lower.startsWith('grok') || OBSOLETE_XAI_MODELS.includes(lower))) {
+    return XAI_DEFAULT_MODEL;
+  }
+  if (prov === 'gemini') {
+    const norm = lower.startsWith('models/') ? lower.slice(7) : lower;
+    if (!mdl || !norm.startsWith('gemini') || OBSOLETE_GEMINI_MODELS.includes(norm)) {
+      return GEMINI_DEFAULT_MODEL;
+    }
+    return lower.startsWith('models/') ? mdl.slice(7) : mdl;
+  }
+  if (prov === 'groq' && (!mdl || lower.startsWith('grok') || lower.startsWith('gemini') || lower.startsWith('models/gemini'))) {
+    return GROQ_DEFAULT_MODEL;
+  }
+  if (!mdl && prov !== 'openai_compatible') {
+    return getDefaultModelForProvider(prov, serverHealth);
+  }
+  return mdl;
+}
 
 function getCurrentUserScope() {
   try {
@@ -190,33 +236,58 @@ function getUserAiSettings(serverHealth = null) {
   if (stored && typeof stored === 'object') {
     let prov = (stored.provider || 'xai').trim().toLowerCase();
     if (!AI_PROVIDER_INFO[prov]) prov = 'xai';
-    let mdl = (stored.model || '').trim();
-    if (OBSOLETE_XAI_MODELS.includes(mdl.toLowerCase())) {
-      mdl = XAI_DEFAULT_MODEL;
+
+    const rawMap = (stored.providers && typeof stored.providers === 'object') ? stored.providers : {};
+    const providers = {};
+    BYOK_PROVIDER_KEYS.forEach((p) => {
+      const entry = (rawMap[p] && typeof rawMap[p] === 'object') ? rawMap[p] : {};
+      providers[p] = {
+        apiKey: (entry.apiKey || '').trim(),
+        model: sanitizeModelForProvider(p, entry.model, serverHealth),
+        ...(p === 'openai_compatible' ? { customBaseUrl: (entry.customBaseUrl || '').trim() } : {}),
+      };
+    });
+
+    const activeEntry = providers[prov] || {};
+    let mdl = sanitizeModelForProvider(prov, stored.model || activeEntry.model, serverHealth);
+    const key = (stored.apiKey !== undefined ? stored.apiKey : (activeEntry.apiKey || '')).trim();
+    const baseUrl = (stored.customBaseUrl !== undefined ? stored.customBaseUrl : (activeEntry.customBaseUrl || '')).trim();
+
+    if (BYOK_PROVIDER_KEYS.includes(prov)) {
+      providers[prov] = {
+        apiKey: key,
+        model: mdl,
+        ...(prov === 'openai_compatible' ? { customBaseUrl: baseUrl } : {}),
+      };
+    }
+
+    if (stored.model && stored.model !== mdl) {
       stored.model = mdl;
+      stored.providers = providers;
       try { localStorage.setItem(getUserAiSettingsStorageKey(), JSON.stringify(stored)); } catch (_) {}
     }
-    if (!mdl && prov !== 'openai_compatible') {
-      mdl = prov === 'xai'
-        ? XAI_DEFAULT_MODEL
-        : prov === 'server_default'
-          ? ((serverHealth && serverHealth.defaultModel) || GROQ_DEFAULT_MODEL)
-          : GROQ_DEFAULT_MODEL;
-    }
-    const key = (stored.apiKey || '').trim();
-    const baseUrl = (stored.customBaseUrl || '').trim();
+
     return {
       provider: prov,
       apiKey: key,
       model: mdl,
       customBaseUrl: baseUrl,
+      providers,
       hasUserKey: Boolean(key && prov !== 'server_default'),
       hasCustomConfig: true,
     };
   }
 
   // No per-user BYOK config saved yet for this account
-  const serverHasOptionalKey = Boolean(serverHealth && serverHealth.groqConfigured);
+  const emptyProviders = {};
+  BYOK_PROVIDER_KEYS.forEach((p) => {
+    emptyProviders[p] = {
+      apiKey: '',
+      model: getDefaultModelForProvider(p, serverHealth),
+      ...(p === 'openai_compatible' ? { customBaseUrl: '' } : {}),
+    };
+  });
+  const serverHasOptionalKey = Boolean(serverHealth && (serverHealth.groqConfigured || serverHealth.geminiConfigured || serverHealth.serverAiConfigured));
   const defaultProv = serverHasOptionalKey ? 'server_default' : 'xai';
   const defaultMdl = serverHasOptionalKey ? (serverHealth.defaultModel || GROQ_DEFAULT_MODEL) : XAI_DEFAULT_MODEL;
   return {
@@ -224,20 +295,54 @@ function getUserAiSettings(serverHealth = null) {
     apiKey: '',
     model: defaultMdl,
     customBaseUrl: '',
+    providers: emptyProviders,
     hasUserKey: false,
     hasCustomConfig: false,
   };
 }
 
 function saveUserAiSettings(settings) {
+  const storageKey = getUserAiSettingsStorageKey();
+  let existing = null;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw) existing = JSON.parse(raw);
+  } catch (_) {}
+
+  const prov = (settings.provider || 'xai').trim().toLowerCase();
+  const existingProviders = (existing && existing.providers && typeof existing.providers === 'object') ? existing.providers : {};
+  const incomingProviders = (settings.providers && typeof settings.providers === 'object') ? settings.providers : {};
+  const providers = {};
+  BYOK_PROVIDER_KEYS.forEach((p) => {
+    const merged = { ...(existingProviders[p] || {}), ...(incomingProviders[p] || {}) };
+    providers[p] = {
+      apiKey: (merged.apiKey || '').trim(),
+      model: sanitizeModelForProvider(p, merged.model),
+      ...(p === 'openai_compatible' ? { customBaseUrl: (merged.customBaseUrl || '').trim() } : {}),
+    };
+  });
+
+  const cleanKey = prov === 'server_default' ? '' : (settings.apiKey || '').trim();
+  const cleanModel = sanitizeModelForProvider(prov, settings.model);
+  const cleanBaseUrl = (settings.customBaseUrl || '').trim();
+
+  if (BYOK_PROVIDER_KEYS.includes(prov)) {
+    providers[prov] = {
+      apiKey: cleanKey,
+      model: cleanModel,
+      ...(prov === 'openai_compatible' ? { customBaseUrl: cleanBaseUrl } : {}),
+    };
+  }
+
   const clean = {
-    provider: settings.provider || 'xai',
-    apiKey: (settings.apiKey || '').trim(),
-    model: (settings.model || '').trim(),
-    customBaseUrl: (settings.customBaseUrl || '').trim(),
+    provider: prov,
+    apiKey: cleanKey,
+    model: cleanModel,
+    customBaseUrl: cleanBaseUrl,
+    providers,
   };
   try {
-    localStorage.setItem(getUserAiSettingsStorageKey(), JSON.stringify(clean));
+    localStorage.setItem(storageKey, JSON.stringify(clean));
     if (clean.model) {
       localStorage.setItem('groq_selected_model', clean.model);
       localStorage.setItem('smart_resume_groq_model', clean.model);
@@ -406,6 +511,8 @@ async function checkBackendHealth(customUrl = null) {
           port: data.port || DEFAULT_BACKEND_PORT,
           database: data.database || 'connected',
           groqConfigured: !!(data.ai && data.ai.groq_configured),
+          geminiConfigured: !!(data.ai && data.ai.gemini_configured),
+          serverAiConfigured: !!(data.ai && data.ai.configured),
           xaiConfigured: !!(data.ai && data.ai.xai_configured),
           groqCloudConfigured: !!(data.ai && data.ai.groq_cloud_configured),
           activeProvider: (data.ai && data.ai.active_provider) || 'none',
@@ -4187,6 +4294,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   const [model, setModel] = useState(() => initialUserCfg.model || XAI_DEFAULT_MODEL);
   const [userApiKey, setUserApiKey] = useState(() => initialUserCfg.apiKey || '');
   const [customBaseUrl, setCustomBaseUrl] = useState(() => initialUserCfg.customBaseUrl || '');
+  const [providerConfigs, setProviderConfigs] = useState(() => initialUserCfg.providers || {});
   const [showUserKey, setShowUserKey] = useState(false);
   const [apiUrl, setApiUrl] = useState(() => {
     try {
@@ -4212,6 +4320,8 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
       reachable: result.reachable,
       status: result.status || (result.reachable ? 'healthy' : 'unreachable'),
       groqConfigured: result.groqConfigured,
+      geminiConfigured: result.geminiConfigured,
+      serverAiConfigured: result.serverAiConfigured,
       xaiConfigured: result.xaiConfigured,
       groqCloudConfigured: result.groqCloudConfigured,
       activeProvider: result.activeProvider || 'none',
@@ -4236,19 +4346,25 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   }, []);
 
   const handleProviderChange = (nextProv) => {
-    setProvider(nextProv);
-    setTestResult(null);
-    if (nextProv === 'xai') {
-      if (!model || !model.toLowerCase().startsWith('grok') || OBSOLETE_XAI_MODELS.includes(model.toLowerCase())) {
-        setModel(XAI_DEFAULT_MODEL);
-      }
-    } else if (nextProv === 'groq') {
-      if (!model || model.toLowerCase().startsWith('grok')) {
-        setModel(GROQ_DEFAULT_MODEL);
-      }
-    } else if (nextProv === 'server_default') {
-      setModel(healthStatus.defaultModel || GROQ_DEFAULT_MODEL);
+    const updatedConfigs = { ...providerConfigs };
+    if (BYOK_PROVIDER_KEYS.includes(provider)) {
+      updatedConfigs[provider] = {
+        apiKey: userApiKey,
+        model,
+        ...(provider === 'openai_compatible' ? { customBaseUrl } : {}),
+      };
     }
+    const targetCfg = updatedConfigs[nextProv] || {};
+    const nextModel = sanitizeModelForProvider(nextProv, targetCfg.model, healthStatus);
+    const nextKey = nextProv === 'server_default' ? '' : (targetCfg.apiKey || '');
+    const nextBaseUrl = nextProv === 'openai_compatible' ? (targetCfg.customBaseUrl || '') : '';
+
+    setProviderConfigs(updatedConfigs);
+    setProvider(nextProv);
+    setModel(nextModel);
+    setUserApiKey(nextKey);
+    setCustomBaseUrl(nextBaseUrl);
+    setTestResult(null);
   };
 
   const handleSaveMyAiSettings = () => {
@@ -4261,11 +4377,21 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
       toast('Enter a Model ID for your OpenAI-compatible provider.', 'error');
       return;
     }
+    const nextConfigs = { ...providerConfigs };
+    if (BYOK_PROVIDER_KEYS.includes(provider)) {
+      nextConfigs[provider] = {
+        apiKey: cleanKey,
+        model: model.trim(),
+        ...(provider === 'openai_compatible' ? { customBaseUrl: customBaseUrl.trim() } : {}),
+      };
+      setProviderConfigs(nextConfigs);
+    }
     saveUserAiSettings({
       provider,
       apiKey: provider === 'server_default' ? '' : cleanKey,
       model: model.trim(),
       customBaseUrl: customBaseUrl.trim(),
+      providers: nextConfigs,
     });
     if (onUpdateAiVerification) onUpdateAiVerification('untested', null);
     setTestResult(null);
@@ -4274,11 +4400,31 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   };
 
   const handleClearMyKey = () => {
+    const nextConfigs = { ...providerConfigs };
+    if (BYOK_PROVIDER_KEYS.includes(provider)) {
+      nextConfigs[provider] = {
+        apiKey: '',
+        model: sanitizeModelForProvider(provider, model, healthStatus),
+        ...(provider === 'openai_compatible' ? { customBaseUrl: '' } : {}),
+      };
+    }
     setUserApiKey('');
-    clearUserAiSettings();
+    setProviderConfigs(nextConfigs);
+    const hasRemainingKey = BYOK_PROVIDER_KEYS.some((p) => (nextConfigs[p]?.apiKey || '').trim());
+    if (hasRemainingKey) {
+      saveUserAiSettings({
+        provider,
+        apiKey: '',
+        model: model.trim(),
+        customBaseUrl: provider === 'openai_compatible' ? '' : customBaseUrl.trim(),
+        providers: nextConfigs,
+      });
+    } else {
+      clearUserAiSettings();
+    }
     setTestResult(null);
     if (onUpdateAiVerification) onUpdateAiVerification('untested', null);
-    toast('Cleared your stored AI key and settings from this browser.', 'info');
+    toast(`Cleared your stored ${AI_PROVIDER_INFO[provider]?.label || ''} API key from this browser.`, 'info');
     if (refreshBackendHealth) refreshBackendHealth();
   };
 
@@ -4298,11 +4444,20 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
 
   const handleSave = () => {
     setApiBase(apiUrl);
+    const nextConfigs = { ...providerConfigs };
+    if (BYOK_PROVIDER_KEYS.includes(provider)) {
+      nextConfigs[provider] = {
+        apiKey: userApiKey.trim(),
+        model: model.trim(),
+        ...(provider === 'openai_compatible' ? { customBaseUrl: customBaseUrl.trim() } : {}),
+      };
+    }
     saveUserAiSettings({
       provider,
       apiKey: provider === 'server_default' ? '' : userApiKey.trim(),
       model: model.trim(),
       customBaseUrl: customBaseUrl.trim(),
+      providers: nextConfigs,
     });
     toast('Saved your user AI preferences in your browser.', 'success');
     if (refreshBackendHealth) refreshBackendHealth();
@@ -4361,7 +4516,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   const isUnhealthy = healthStatus.status === 'unhealthy';
   const isUnreachable = !healthStatus.loading && (healthStatus.status === 'unreachable' || (!healthStatus.reachable && !isUnhealthy));
   const hasActiveUserKey = provider !== 'server_default' && Boolean(userApiKey.trim());
-  const hasServerFallback = Boolean(healthStatus.groqConfigured);
+  const hasServerFallback = Boolean(healthStatus.groqConfigured || healthStatus.geminiConfigured || healthStatus.serverAiConfigured);
   const hasAnyKey = isHealthy && (hasActiveUserKey || (provider === 'server_default' && hasServerFallback));
   const isKeyMissing = isHealthy && !hasAnyKey;
   const genVerified = testResult?.success === true || initialHealth?.generationStatus === 'verified';
@@ -4406,7 +4561,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   } else if (hasAnyKey && hasServerFallback) {
     descriptionText = `Backend online (${healthStatus.latencyMs}ms) with an optional host key (${healthStatus.keyStatus}). You can configure your own BYOK key below at any time, and click "Test AI Generation" to verify live access.`;
   } else if (isKeyMissing) {
-    descriptionText = `Backend is online (${healthStatus.latencyMs}ms). Enter your own API key below for xAI Grok, Groq Cloud, or an OpenAI-compatible provider (saved only in your browser).`;
+    descriptionText = `Backend is online (${healthStatus.latencyMs}ms). Enter your own API key below for xAI Grok, Groq Cloud, Google Gemini, or an OpenAI-compatible provider (saved only in your browser).`;
   } else if (isUnhealthy) {
     descriptionText = `Backend Unhealthy: Server was reached at ${healthStatus.baseUrl || apiUrl}, but reported issues: ${healthStatus.error || 'Server error'}.`;
   } else {
@@ -4526,6 +4681,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
               >
                 <option value="xai">xAI Grok (api.x.ai)</option>
                 <option value="groq">Groq Cloud (api.groq.com)</option>
+                <option value="gemini">Google Gemini (aistudio.google.com)</option>
                 <option value="openai_compatible">OpenAI-Compatible Provider (Custom Base URL)</option>
                 <option value="server_default">Server Default (Optional Host Key)</option>
               </select>
@@ -4542,7 +4698,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                   placeholder="https://api.openai.com/v1 (or https://openrouter.ai/api/v1)"
                 />
                 <p style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
-                  Targets OpenAI-compatible <code>/chat/completions</code> endpoints. Providers using custom schemas (such as Anthropic Messages or native Gemini REST) require a dedicated backend adapter.
+                  Targets OpenAI-compatible <code>/chat/completions</code> endpoints. Select <strong>Google Gemini</strong> in AI Provider above for native Gemini support; other custom schemas (such as Anthropic Messages) require a dedicated backend adapter.
                 </p>
               </div>
             )}
@@ -4564,6 +4720,12 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                     <option value="llama-3.1-8b-instant">llama-3.1-8b-instant (Groq • Fast)</option>
                     <option value="mixtral-8x7b-32768">mixtral-8x7b-32768 (Groq • MoE 32k)</option>
                   </select>
+                ) : provider === 'gemini' ? (
+                  <select className="form-select" value={model} onChange={(e) => setModel(e.target.value)}>
+                    {GEMINI_MODEL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
                 ) : (
                   <input
                     type="text"
@@ -4579,7 +4741,9 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
             {provider !== 'server_default' && (
               <div className="form-group" style={{ marginBottom: '0.65rem' }}>
                 <div className="flex justify-between items-center">
-                  <label className="form-label">Your API Key</label>
+                  <label className="form-label">
+                    {provider === 'gemini' ? 'Google AI Studio API Key' : 'Your API Key'}
+                  </label>
                   <button
                     type="button"
                     className="auth-toggle-pwd"
@@ -4593,8 +4757,25 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                   className="form-input"
                   value={userApiKey}
                   onChange={(e) => setUserApiKey(e.target.value)}
-                  placeholder={provider === 'xai' ? 'Paste your xai-... key' : provider === 'groq' ? 'Paste your gsk_... key' : 'Paste your provider API key'}
+                  placeholder={
+                    provider === 'xai'
+                      ? 'Paste your xai-... key'
+                      : provider === 'groq'
+                        ? 'Paste your gsk_... key'
+                        : provider === 'gemini'
+                          ? 'Paste your Google AI Studio API key (AIza...)'
+                          : 'Paste your provider API key'
+                  }
                 />
+                {provider === 'gemini' && (
+                  <p style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '0.3rem', marginBottom: 0 }}>
+                    Create your own key in{' '}
+                    <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>
+                      Google AI Studio
+                    </a>
+                    . Gemini usage is subject to Google AI Studio's current quotas and availability. Sent over HTTPS only for your requests via the <code>X-AI-API-Key</code> header and never saved on Render.
+                  </p>
+                )}
               </div>
             )}
 
@@ -4609,7 +4790,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
               )}
             </div>
             <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.45rem', marginBottom: 0 }}>
-              Stored only in your browser for account <code>{decodeURIComponent(getCurrentUserScope())}</code>. Keys: <a href="https://console.x.ai/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>xAI Console</a> • <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>Groq Console</a>
+              Stored only in your browser for account <code>{decodeURIComponent(getCurrentUserScope())}</code>. Keys: <a href="https://console.x.ai/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>xAI Console</a> • <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>Groq Console</a> • <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>Google AI Studio</a>
             </p>
           </div>
 
@@ -5696,7 +5877,7 @@ return (
       <div className="navbar-actions">
         {(() => {
           const userAi = getUserAiSettings(backendHealth);
-          const hasAnyAiKey = userAi.hasUserKey || (userAi.provider === 'server_default' && backendHealth.groqConfigured);
+          const hasAnyAiKey = userAi.hasUserKey || (userAi.provider === 'server_default' && (backendHealth.groqConfigured || backendHealth.geminiConfigured || backendHealth.serverAiConfigured));
           return (
             <button
               className={`backend-status-pill ${backendHealth.reachable ? (backendHealth.generationStatus === 'verified' ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`}
