@@ -411,6 +411,12 @@ def test_gemini_byok_adapter_and_routes():
                     'invalid_credentials',
                 ),
                 (
+                    400,
+                    {'error': {'code': 400, 'message': 'User location is not supported for the API use.', 'status': 'FAILED_PRECONDITION'}},
+                    400,
+                    'location_unsupported',
+                ),
+                (
                     403,
                     {'error': {'code': 403, 'message': 'Permission denied for AIzaTestGeminiSecret7777', 'status': 'PERMISSION_DENIED'}},
                     403,
@@ -444,6 +450,11 @@ def test_gemini_byok_adapter_and_routes():
                     assert 'AIzaTestGeminiSecret7777' not in str(err_body)
                     assert err_res.headers.get('Access-Control-Allow-Origin') == 'https://modified-project-repo-bwwj.vercel.app'
                     assert 'x-ai-api-key' in err_res.headers.get('Access-Control-Allow-Headers', '').lower()
+                    if exp_type == 'location_unsupported':
+                        err_lower = err_body.get('error', '').lower()
+                        assert 'location' in err_lower or 'eligibility' in err_lower, err_body
+                        assert 'outbound ip' in err_lower, err_body
+                        assert 'vpn' not in err_lower and 'proxy' not in err_lower, err_body
 
         assert 'AIzaTestGeminiSecret7777' not in log_buf.getvalue()
 
@@ -453,6 +464,142 @@ def test_gemini_byok_adapter_and_routes():
 
     _without_server_ai_env(_run)
     print("✓ test_gemini_byok_adapter_and_routes PASSED")
+
+
+def test_gemini_server_fallback_and_override():
+    import io
+    from contextlib import redirect_stdout
+    from unittest import mock
+
+    def _mock_response(status_code, payload):
+        resp = mock.MagicMock()
+        resp.status_code = status_code
+        resp.ok = 200 <= status_code < 300
+        resp.reason = 'Error'
+        resp.text = ''
+        resp.json.return_value = payload
+        return resp
+
+    def _run():
+        before_env = {}
+        for p in ['.env', 'backend/.env']:
+            if os.path.exists(p):
+                with open(p, 'r', encoding='utf-8') as f:
+                    before_env[p] = f.read()
+
+        # 1. Missing GEMINI_API_KEY returns clear setup message without breaking other providers
+        miss_res = client.post(
+            '/api/groq-chat',
+            json={'prompt': 'Hello', 'provider': 'gemini', 'model': 'gemini-3.8-flash'},
+        )
+        assert miss_res.status_code == 503, miss_res.get_json()
+        miss_body = miss_res.get_json()
+        assert miss_body['error_type'] == 'not_configured'
+        assert 'GEMINI_API_KEY' in miss_body['error']
+
+        # Other BYOK providers still work when GEMINI_API_KEY is absent
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'choices': [{'message': {'content': 'Groq still works'}}]
+        })):
+            g_res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': 'gsk_otherprovider_key_12345678'},
+                json={'prompt': 'Hi', 'provider': 'groq', 'model': 'llama-3.3-70b-versatile'},
+            )
+            assert g_res.status_code == 200, g_res.get_json()
+
+        # 2. Server-side GEMINI_API_KEY fallback works when user provides no key, and is never leaked
+        server_secret = 'AIzaServerSharedSecret55556666'
+        os.environ['GEMINI_API_KEY'] = server_secret
+
+        st_res = client.get('/api/ai/status')
+        assert st_res.status_code == 200
+        st_body = st_res.get_json()
+        assert st_body['gemini_configured'] is True
+        assert st_body['active_provider'] == 'gemini'
+        assert server_secret not in str(st_body)
+
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'candidates': [{'content': {'parts': [{'text': 'Server Gemini fallback OK'}]}}]
+        })) as m_post:
+            fb_res = client.post(
+                '/api/groq-chat',
+                json={'prompt': 'Reply OK', 'provider': 'gemini', 'model': 'gemini-3.8-flash'},
+            )
+            assert fb_res.status_code == 200, fb_res.get_json()
+            fb_body = fb_res.get_json()
+            assert fb_body['provider'] == 'gemini'
+            assert fb_body['text'] == 'Server Gemini fallback OK'
+            assert server_secret not in str(fb_body)
+            assert m_post.call_args[1]['headers'].get('x-goog-api-key') == server_secret
+            assert '?key=' not in m_post.call_args[0][0]
+
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'candidates': [{'content': {'parts': [{'text': 'Server default via Gemini OK'}]}}]
+        })) as m_post:
+            sd_res = client.post(
+                '/api/groq-chat',
+                json={'prompt': 'Reply OK', 'provider': 'server_default'},
+            )
+            assert sd_res.status_code == 200, sd_res.get_json()
+            assert sd_res.get_json()['provider'] == 'gemini'
+            assert m_post.call_args[1]['headers'].get('x-goog-api-key') == server_secret
+
+        # 3. User-supplied Gemini key strictly overrides shared GEMINI_API_KEY and never silently falls back on error
+        user_secret = 'AIzaUserOverrideSecret99990000'
+        with mock.patch('requests.post', return_value=_mock_response(200, {
+            'candidates': [{'content': {'parts': [{'text': 'User BYOK override OK'}]}}]
+        })) as m_post:
+            byok_res = client.post(
+                '/api/groq-chat',
+                headers={'X-AI-API-Key': user_secret},
+                json={'prompt': 'Reply OK', 'provider': 'gemini', 'model': 'gemini-3.5-flash-lite'},
+            )
+            assert byok_res.status_code == 200, byok_res.get_json()
+            assert byok_res.get_json()['text'] == 'User BYOK override OK'
+            assert m_post.call_args[1]['headers'].get('x-goog-api-key') == user_secret
+            assert user_secret not in str(byok_res.get_json())
+            assert server_secret not in str(byok_res.get_json())
+
+        # Both user key and server key are redacted in error responses and stdout logs; no fallback on BYOK 401
+        log_buf = io.StringIO()
+        with redirect_stdout(log_buf):
+            with mock.patch('requests.post', return_value=_mock_response(
+                400,
+                {'error': {'code': 400, 'message': f'API key not valid: {user_secret}', 'status': 'INVALID_ARGUMENT', 'details': [{'reason': 'API_KEY_INVALID'}]}},
+            )) as m_post:
+                err_res = client.post(
+                    '/api/groq-chat',
+                    headers={'X-AI-API-Key': user_secret},
+                    json={'prompt': 'Reply OK', 'provider': 'gemini', 'model': 'gemini-3.8-flash'},
+                )
+                assert err_res.status_code == 401, err_res.get_json()
+                assert m_post.call_count == 1, 'User BYOK failure must not silently fall back to server GEMINI_API_KEY'
+                assert user_secret not in str(err_res.get_json())
+                assert server_secret not in str(err_res.get_json())
+
+            with mock.patch('requests.post', return_value=_mock_response(
+                400,
+                {'error': {'code': 400, 'message': f'API key not valid: {server_secret}', 'status': 'INVALID_ARGUMENT', 'details': [{'reason': 'API_KEY_INVALID'}]}},
+            )):
+                srv_err = client.post(
+                    '/api/groq-chat',
+                    json={'prompt': 'Reply OK', 'provider': 'gemini', 'model': 'gemini-3.8-flash'},
+                )
+                assert srv_err.status_code == 401, srv_err.get_json()
+                assert server_secret not in str(srv_err.get_json())
+
+        captured_logs = log_buf.getvalue()
+        assert user_secret not in captured_logs
+        assert server_secret not in captured_logs
+
+        os.environ.pop('GEMINI_API_KEY', None)
+        for p, prev in before_env.items():
+            with open(p, 'r', encoding='utf-8') as f:
+                assert f.read() == prev, f"{p} must never be modified"
+
+    _without_server_ai_env(_run)
+    print("✓ test_gemini_server_fallback_and_override PASSED")
 
 
 if __name__ == '__main__':
@@ -469,6 +616,7 @@ if __name__ == '__main__':
     test_configure_key_endpoint()
     test_groq_chat_byok_request_settings()
     test_gemini_byok_adapter_and_routes()
+    test_gemini_server_fallback_and_override()
     print("==================================================")
     print("ALL BACKEND FLASK ROUTE TESTS PASSED!")
     print("==================================================")

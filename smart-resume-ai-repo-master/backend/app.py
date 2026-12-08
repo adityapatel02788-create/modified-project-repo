@@ -1884,6 +1884,28 @@ def resolve_ai_provider_and_model(
 
         # Standard built-in providers: 'xai', 'groq', or 'gemini'
         adapter = AI_PROVIDER_ADAPTERS[prov]
+        target_model = req_model or adapter['default_model']()
+        target_norm = target_model.lower()
+        if target_norm.startswith('models/'):
+            target_model = target_model[len('models/'):]
+            target_norm = target_model.lower()
+
+        if prov == 'gemini' and not byok_key:
+            if target_norm.startswith('grok') or not target_norm.startswith('gemini'):
+                return (
+                    None, None, target_model, adapter['endpoint'],
+                    f"Model '{target_model}' is not a Google Gemini model. Select a Gemini model such as '{_get_default_gemini_model()}'.",
+                    400, 'model_unavailable', 'none'
+                )
+            gemini_server_key = get_gemini_api_key()
+            if not gemini_server_key:
+                return (
+                    None, None, target_model, adapter['endpoint'],
+                    "Google Gemini backend fallback is not configured (GEMINI_API_KEY is not set on the server). Set GEMINI_API_KEY in Render Dashboard environment variables, enter your own Google AI Studio key in AI Settings, or select another provider.",
+                    503, 'not_configured', 'none'
+                )
+            return ('gemini', gemini_server_key, target_model, adapter['endpoint'], None, 200, None, 'server_optional')
+
         if not byok_key:
             return (
                 None, None, req_model, adapter['endpoint'],
@@ -1927,12 +1949,6 @@ def resolve_ai_provider_and_model(
                 "This key starts with 'xai-' (xAI Grok), while Google Gemini is selected. Switch Provider to xAI Grok or enter a Google AI Studio key.",
                 400, 'invalid_credentials', 'user_byok'
             )
-
-        target_model = req_model or adapter['default_model']()
-        target_norm = target_model.lower()
-        if target_norm.startswith('models/'):
-            target_model = target_model[len('models/'):]
-            target_norm = target_model.lower()
 
         if prov == 'groq' and target_norm.startswith('grok'):
             return (
@@ -1979,7 +1995,7 @@ def resolve_ai_provider_and_model(
         if not gemini_key:
             return (
                 None, None, req_model, GEMINI_API_BASE_URL,
-                f"No Gemini key configured for '{req_model}'. Open AI Settings and enter your own Google AI Studio API key (stored in your browser).",
+                f"No Google Gemini API key configured for '{req_model}'. Enter your own Google AI Studio key in AI Settings, or set GEMINI_API_KEY in the Render backend environment variables.",
                 503, 'not_configured', 'server_optional'
             )
         return ('gemini', gemini_key, req_model, GEMINI_API_BASE_URL, None, 200, None, 'server_optional')
@@ -2088,6 +2104,17 @@ def call_provider_chat_completion(
         error_type = 'invalid_credentials'
         return_status = 401
         detailed = f"Invalid or expired {provider_title} API key (HTTP {upstream_status}): {err_reason}. Verify {key_owner_label} at {console_url}."
+    elif (
+        'failed_precondition' in lower_reason
+        or 'location is not supported' in lower_reason
+        or ('unsupported' in lower_reason and any(w in lower_reason for w in ('location', 'region', 'country', 'territory')))
+    ):
+        error_type = 'location_unsupported'
+        return_status = upstream_status
+        detailed = (
+            f"{provider_title} rejected the request based on location or eligibility (HTTP {upstream_status}, FAILED_PRECONDITION): {err_reason}. "
+            "This is not an API key format or model ID error. Because the backend forwards requests from Render's server, Google checks both the backend's outbound IP region/classification and your Google AI Studio account eligibility (https://ai.google.dev/gemini-api/docs/available-regions)."
+        )
     elif upstream_status == 402 or (
         upstream_status == 403 and any(w in lower_reason for w in ('credit', 'billing', 'balance', 'insufficient', 'payment', 'quota', 'spend'))
     ):

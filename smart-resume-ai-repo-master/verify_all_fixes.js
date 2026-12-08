@@ -590,6 +590,73 @@ test('Frontend getApiBase aligns host for 127.0.0.1 & authApiFetch provides resi
   assert.strictEqual(getApiBase(), '', 'Must return relative empty string when served directly on port 5000');
 });
 
+// ----------------------------------------------------
+// TEST 22: Frontend Gemini BYOK & Per-User / Per-Provider Settings
+// ----------------------------------------------------
+test('Frontend BYOK settings support Google Gemini, isolate users, and retain per-provider keys', () => {
+  const appJs = fs.readFileSync('app-react.js', 'utf8');
+  const appJsx = fs.readFileSync('app-react.jsx', 'utf8');
+  const viteAppJsx = fs.readFileSync('frontend/src/App.jsx', 'utf8');
+
+  [appJs, appJsx, viteAppJsx].forEach((src) => {
+    assert(src.includes('https://aistudio.google.com/apikey'), 'Must link to Google AI Studio API key page');
+    assert(src.includes('gemini-3.8-flash'), 'Must include active Gemini 3.8 Flash model');
+  });
+
+  const store = {};
+  const mockLocalStorage = {
+    getItem: (k) => (k in store ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+  const fn = new Function(
+    'window', 'document', 'localStorage', 'React',
+    `${appJs}\nreturn { getUserAiSettings, saveUserAiSettings, buildAiRequestInit, formatActionableAiError, AI_PROVIDER_INFO };`
+  );
+  const exportsObj = fn(
+    { location: { protocol: 'https:', hostname: 'app.vercel.app', port: '', host: 'app.vercel.app' }, scrollTo: () => {}, addEventListener: () => {}, removeEventListener: () => {} },
+    { documentElement: { setAttribute: () => {} }, getElementById: () => null, createElement: () => ({ style: {} }), body: {} },
+    mockLocalStorage,
+    { useState: (i) => [typeof i === 'function' ? i() : i, () => {}], useEffect: () => {}, useRef: () => ({ current: null }), useMemo: (f) => f(), createElement: (...a) => ({ type: a[0], props: a[1], children: a.slice(2) }) }
+  );
+
+  // User A saves xAI key and then Gemini key; both remain retained under User A
+  mockLocalStorage.setItem('smart_resume_auth_user', JSON.stringify({ email: 'alice@example.com' }));
+  exportsObj.saveUserAiSettings({ provider: 'xai', apiKey: 'xai-alice-key-1111', model: 'grok-4.7' });
+  exportsObj.saveUserAiSettings({ provider: 'gemini', apiKey: 'AIzaAliceGeminiKey2222', model: 'gemini-3.5-flash-lite' });
+
+  const aliceCfg = exportsObj.getUserAiSettings();
+  assert.strictEqual(aliceCfg.provider, 'gemini');
+  assert.strictEqual(aliceCfg.model, 'gemini-3.5-flash-lite');
+  assert.strictEqual(aliceCfg.apiKey, 'AIzaAliceGeminiKey2222');
+  assert.strictEqual(aliceCfg.providers.xai.apiKey, 'xai-alice-key-1111');
+  assert.strictEqual(aliceCfg.providers.xai.model, 'grok-4.7');
+  assert.strictEqual(aliceCfg.providers.gemini.apiKey, 'AIzaAliceGeminiKey2222');
+
+  const reqInit = exportsObj.buildAiRequestInit({ prompt: 'Hello' }, aliceCfg);
+  assert.strictEqual(reqInit.headers['X-AI-API-Key'], 'AIzaAliceGeminiKey2222');
+  const parsedBody = JSON.parse(reqInit.body);
+  assert.strictEqual(parsedBody.provider, 'gemini');
+  assert.strictEqual(parsedBody.model, 'gemini-3.5-flash-lite');
+
+  // User B has completely isolated browser storage
+  mockLocalStorage.setItem('smart_resume_auth_user', JSON.stringify({ email: 'bob@example.com' }));
+  const bobCfg = exportsObj.getUserAiSettings();
+  assert.strictEqual(bobCfg.hasUserKey, false);
+  assert.strictEqual(bobCfg.apiKey, '');
+  assert.strictEqual(bobCfg.providers.gemini.apiKey, '');
+
+  // Location / eligibility FAILED_PRECONDITION formatting gives practical steps without VPN recommendations
+  const locMsg = exportsObj.formatActionableAiError(400, {
+    error_type: 'location_unsupported',
+    error: 'Google Gemini rejected the request based on location or eligibility (HTTP 400, FAILED_PRECONDITION).'
+  }, 'Fallback');
+  assert(locMsg.includes('FAILED_PRECONDITION'), 'Must name FAILED_PRECONDITION clearly');
+  assert(locMsg.toLowerCase().includes('not an invalid api key'), 'Must clarify it is not an invalid API key');
+  assert(locMsg.toLowerCase().includes('render backend region') || locMsg.toLowerCase().includes('outbound ip'), 'Must mention Render region / outbound IP classification');
+  assert(!/\bvpn\b|\bproxy\b/i.test(locMsg), 'Must never recommend VPNs or proxies');
+});
+
 console.log(`\n========================================================`);
 console.log(`RESULT: ${passedTests}/${totalTests} TESTS PASSED`);
 console.log(`========================================================`);

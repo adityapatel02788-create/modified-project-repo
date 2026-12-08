@@ -377,6 +377,12 @@ function formatActionableAiError(status, data, fallbackMsg) {
   const errType = data?.error_type || '';
   const rawErr = data?.error || fallbackMsg || 'AI generation failed.';
   if (status === 401 || errType === 'invalid_credentials') return `Invalid API Key (401): ${rawErr}`;
+  if (errType === 'location_unsupported' || /failed_precondition|location is not supported/i.test(rawErr)) {
+    return (
+      `Location / Eligibility Restricted (HTTP ${status || 400} FAILED_PRECONDITION): Google rejected this request based on location or project eligibility — not an invalid API key or model. ` +
+      'Verify Google AI Studio account/project eligibility (ai.google.dev/gemini-api/docs/available-regions), test from a direct supported-region connection, and check your Render backend region or outbound IP classification (or choose another provider in AI Settings).'
+    );
+  }
   if (status === 402 || errType === 'insufficient_credits') return `Insufficient Credits / Billing (HTTP ${status || 402}): ${rawErr}`;
   if (status === 403 || errType === 'forbidden') return `Forbidden Access (403): ${rawErr}`;
   if (status === 404 || errType === 'model_unavailable') return `Model Unavailable (${status || 404}): ${rawErr}`;
@@ -510,6 +516,7 @@ async function checkBackendHealth(customUrl = null) {
           keyStatus: (data.ai && data.ai.key_status) || 'Not Configured',
           xaiKeyStatus: (data.ai && data.ai.xai_key_status) || 'Not Configured',
           groqKeyStatus: (data.ai && data.ai.groq_key_status) || 'Not Configured',
+          geminiKeyStatus: (data.ai && data.ai.gemini_key_status) || 'Not Configured',
           provider: (data.ai && data.ai.provider) || 'Not Configured',
           defaultModel: (data.ai && data.ai.default_model) || 'llama-3.3-70b-versatile',
           baseUrl: baseUrl,
@@ -4318,6 +4325,7 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
       keyStatus: result.keyStatus || 'Not Configured',
       xaiKeyStatus: result.xaiKeyStatus || 'Not Configured',
       groqKeyStatus: result.groqKeyStatus || 'Not Configured',
+      geminiKeyStatus: result.geminiKeyStatus || 'Not Configured',
       defaultModel: result.defaultModel || GROQ_DEFAULT_MODEL,
       port: result.port || 5000,
       database: result.database || 'connected',
@@ -4507,7 +4515,8 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
   const isUnreachable = !healthStatus.loading && (healthStatus.status === 'unreachable' || (!healthStatus.reachable && !isUnhealthy));
   const hasActiveUserKey = provider !== 'server_default' && Boolean(userApiKey.trim());
   const hasServerFallback = Boolean(healthStatus.groqConfigured || healthStatus.geminiConfigured || healthStatus.serverAiConfigured);
-  const hasAnyKey = isHealthy && (hasActiveUserKey || (provider === 'server_default' && hasServerFallback));
+  const hasGeminiServerFallback = provider === 'gemini' && !hasActiveUserKey && Boolean(healthStatus.geminiConfigured);
+  const hasAnyKey = isHealthy && (hasActiveUserKey || (provider === 'server_default' && hasServerFallback) || hasGeminiServerFallback);
   const isKeyMissing = isHealthy && !hasAnyKey;
   const genVerified = testResult?.success === true || initialHealth?.generationStatus === 'verified';
   const genFailed = testResult?.success === false || initialHealth?.generationStatus === 'failed';
@@ -4548,6 +4557,8 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
     descriptionText = `Backend online, but live generation failed: ${testResult?.msg || initialHealth?.generationError || 'Check your API key, billing credits, or model ID.'}`;
   } else if (hasActiveUserKey) {
     descriptionText = `Your ${AI_PROVIDER_INFO[provider]?.label || provider} key (${maskApiKeyPreview(userApiKey)}) is saved locally in your browser profile for this account. Saving a key does not confirm generation works — click "Test AI Generation" below.`;
+  } else if (hasGeminiServerFallback) {
+    descriptionText = `Backend online (${healthStatus.latencyMs}ms) with shared server GEMINI_API_KEY fallback (${healthStatus.geminiKeyStatus || healthStatus.keyStatus}). You can leave your own key blank to use the backend key, or paste your own Google AI Studio key below for per-user override.`;
   } else if (hasAnyKey && hasServerFallback) {
     descriptionText = `Backend online (${healthStatus.latencyMs}ms) with an optional host key (${healthStatus.keyStatus}). You can configure your own BYOK key below at any time, and click "Test AI Generation" to verify live access.`;
   } else if (isKeyMissing) {
@@ -4655,10 +4666,10 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                 fontWeight: 600,
                 padding: '2px 8px',
                 borderRadius: '4px',
-                background: hasActiveUserKey ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
-                color: hasActiveUserKey ? '#10b981' : '#f59e0b'
+                background: (hasActiveUserKey || hasGeminiServerFallback) ? 'rgba(16, 185, 129, 0.15)' : 'rgba(245, 158, 11, 0.15)',
+                color: (hasActiveUserKey || hasGeminiServerFallback) ? '#10b981' : '#f59e0b'
               }}>
-                {hasActiveUserKey ? `Saved in Browser (${maskApiKeyPreview(userApiKey)})` : (provider === 'server_default' && hasServerFallback ? 'Using Server Default' : 'No User Key Set')}
+                {hasActiveUserKey ? `Saved in Browser (${maskApiKeyPreview(userApiKey)})` : (hasGeminiServerFallback ? 'Using Server GEMINI_API_KEY' : (provider === 'server_default' && hasServerFallback ? 'Using Server Default' : 'No User Key Set'))}
               </span>
             </div>
 
@@ -4759,11 +4770,11 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                 />
                 {provider === 'gemini' && (
                   <p style={{ fontSize: '0.71rem', color: 'var(--text-muted)', marginTop: '0.3rem', marginBottom: 0 }}>
-                    Create your own key in{' '}
+                    Leave blank to use the backend&apos;s shared <code>GEMINI_API_KEY</code> fallback (when set on Render), or paste your own key from{' '}
                     <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>
                       Google AI Studio
                     </a>
-                    . Gemini usage is subject to Google AI Studio's current quotas and availability. Sent over HTTPS only for your requests via the <code>X-AI-API-Key</code> header and never saved on Render.
+                    {' '}for per-user BYOK over HTTPS (never logged or saved on Render). Usage is subject to Google AI Studio&apos;s quotas and availability.
                   </p>
                 )}
               </div>
@@ -4818,7 +4829,22 @@ function SettingsModal({ onClose, backendHealth: initialHealth, refreshBackendHe
                 borderRadius: '4px',
                 borderLeft: `3px solid ${testResult.success ? '#10b981' : '#f59e0b'}`
               }}>
-                {testResult.msg}
+                <div>{testResult.msg}</div>
+                {!testResult.success && (testResult.errorType === 'location_unsupported' || /failed_precondition|location is not supported/i.test(testResult.msg || '')) && (
+                  <ul style={{ margin: '0.5rem 0 0 1.1rem', padding: 0, color: 'var(--text-secondary)', fontWeight: 400, lineHeight: 1.5, fontSize: '0.74rem' }}>
+                    <li>
+                      <strong>Test from a direct supported-region connection:</strong> Verify Gemini availability on a direct connection in a{' '}
+                      <a href="https://ai.google.dev/gemini-api/docs/available-regions" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>supported region</a>.
+                    </li>
+                    <li>
+                      <strong>Check Google AI Studio eligibility:</strong> Confirm your Google account age/account type and project availability in{' '}
+                      <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)', textDecoration: 'underline' }}>Google AI Studio</a>.
+                    </li>
+                    <li>
+                      <strong>Check Render region / outbound IP classification:</strong> Because requests to Gemini originate from the Render backend, Google evaluates Render&apos;s outbound IP geolocation. Moving regions on Render requires creating a new Web Service in a supported region, or you can manually switch providers above.
+                    </li>
+                  </ul>
+                )}
               </div>
             )}
           </div>
@@ -5867,7 +5893,7 @@ return (
       <div className="navbar-actions">
         {(() => {
           const userAi = getUserAiSettings(backendHealth);
-          const hasAnyAiKey = userAi.hasUserKey || (userAi.provider === 'server_default' && (backendHealth.groqConfigured || backendHealth.geminiConfigured || backendHealth.serverAiConfigured));
+          const hasAnyAiKey = userAi.hasUserKey || (userAi.provider === 'server_default' && (backendHealth.groqConfigured || backendHealth.geminiConfigured || backendHealth.serverAiConfigured)) || (userAi.provider === 'gemini' && Boolean(backendHealth.geminiConfigured));
           return (
             <button
               className={`backend-status-pill ${backendHealth.reachable ? (backendHealth.generationStatus === 'verified' ? 'status-healthy' : 'status-warning') : 'status-unreachable'}`}
