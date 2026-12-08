@@ -6069,16 +6069,14 @@ function AuthView({ onLoginSuccess }) {
     className: "auth-card"
   }, /*#__PURE__*/React.createElement("div", {
     className: "auth-header",
-    style: { textAlign: 'center', marginBottom: '1.5rem' }
+    style: { textAlign: 'center', marginBottom: '0.65rem' }
   }, /*#__PURE__*/React.createElement("div", {
-    style: { display: 'flex', justifyContent: 'center', marginBottom: '1.25rem' }
-  }, /*#__PURE__*/React.createElement(BrandLogo, { size: "lg" })), /*#__PURE__*/React.createElement("p", {
+    style: { display: 'flex', justifyContent: 'center', marginBottom: authMode === 'login' ? '0.2rem' : '0.85rem' }
+  }, /*#__PURE__*/React.createElement(BrandLogo, { size: "lg" })), authMode !== 'login' && /*#__PURE__*/React.createElement("p", {
     className: "auth-subtitle"
   }, authMode === 'verify'
     ? "Enter the 6-digit confirmation code to activate your account"
-    : authMode === 'register'
-      ? "Create your account to start building vector-grade resumes"
-      : "Sign in to access your resumes, templates & Groq AI studio")), errorMessage && /*#__PURE__*/React.createElement("div", {
+    : "Create your account to start building vector-grade resumes")), errorMessage && /*#__PURE__*/React.createElement("div", {
     className: "auth-error-alert"
   }, "⚠️ " + errorMessage), infoMessage && /*#__PURE__*/React.createElement("div", {
     className: "auth-info-alert"

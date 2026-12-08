@@ -30,7 +30,7 @@
     .auth-logo-wrap {
       display: flex;
       justify-content: center;
-      margin-bottom: 1.25rem;
+      margin-bottom: 0.35rem;
     }
 
     .auth-logo-img {
@@ -48,7 +48,7 @@
       <div class="auth-logo-wrap">
         <img src="assets/logo.svg" alt="Smart Resume AI Builder" class="auth-logo-img">
       </div>
-      <p class="auth-subtitle" id="authSubtitle">Sign in to access your resumes, templates & Groq AI studio</p>
+      <p class="auth-subtitle" id="authSubtitle" style="display: none;"></p>
     </div>
 
     <div class="auth-error-alert" id="error" style="display: none;"></div>
@@ -235,13 +235,15 @@
       switchPrompt.textContent = "Already have an account? ";
       switchBtn.textContent = "Sign In";
       authSubtitle.textContent = "Create your account to start building vector-grade resumes";
+      authSubtitle.style.display = "block";
     } else {
       nameGroup.style.display = "none";
       fullName.required = false;
       submitBtn.textContent = "Sign In to Workspace";
       switchPrompt.textContent = "Don't have an account yet? ";
       switchBtn.textContent = "Register Here";
-      authSubtitle.textContent = "Sign in to access your resumes, templates & Groq AI studio";
+      authSubtitle.textContent = "";
+      authSubtitle.style.display = "none";
     }
   });
 
